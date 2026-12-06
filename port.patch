@@ -15493,3 +15493,33 @@ index 0000000..c4ef346
 +        }
 +    };
 +}
+--- a/source/comvars.ixx
++++ b/source/comvars.ixx
+@@ -2,6 +2,7 @@
+ 
+ #include <common.hxx>
+ #include <D3D9Types.h>
++#include <exception>
+ 
+ export module comvars;
+ 
+@@ -3286,7 +3287,18 @@
+         pattern = find_pattern("A3 ? ? ? ? C7 05 ? ? ? ? ? ? ? ? E8 ? ? ? ? A1", "A3 ? ? ? ? C7 05 ? ? ? ? ? ? ? ? E8 ? ? ? ? 8B 0D");
+         RageDirect3DDevice9::m_pRealDevice = *pattern.get_first<IDirect3DDevice9**>(1);
+ 
+-        pattern = find_pattern("A1 ? ? ? ? 83 F8 08 74 17", "A1 ? ? ? ? 83 F8 08 74 0C");
++        // CSettings::InitializeTabs may already have installed pageBackgroundHook
++        // over the original A1 instruction, depending on static initialization order.
++        // Prefer the independent currentScreen load used by the menu scroll routine.
++        // Both CE references below resolve to the same menu-tab variable.
++        pattern = find_pattern("A1 ? ? ? ? 8D 0C 40 0F B7 14 CD ? ? ? ? 8B C2",
++                               "A1 ? ? ? ? 83 F8 46 77 24 0F B6 80",
++                               "A1 ? ? ? ? 83 F8 08 74 17", "A1 ? ? ? ? 83 F8 08 74 0C");
++        if (pattern.empty())
++        {
++            OutputDebugStringA("RAGE IV: unable to resolve pMenuTab; refusing an unsafe null dereference.\n");
++            std::terminate();
++        }
+         pMenuTab = *pattern.get_first<int32_t*>(1);
+ 
+         pattern = find_pattern("E8 ? ? ? ? 84 C0 75 44 38 05 ? ? ? ? 74 26", "E8 ? ? ? ? 84 C0 75 42 38 05");
