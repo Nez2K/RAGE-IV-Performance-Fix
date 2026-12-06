@@ -14926,7 +14926,7 @@ index 0000000..c4ef346
 +}
 --- /dev/null
 +++ b/source/rageprofiler.h
-@@ -0,0 +1,350 @@
+@@ -0,0 +1,353 @@
 +#pragma once
 +// RAGE IV v0.4 diagnostic-only sampler. No new affinity, priority or engine patches.
 +#include <Windows.h>
@@ -14940,6 +14940,7 @@ index 0000000..c4ef346
 +#include <process.h>
 +#include "ragegpu.h"
 +#include "ragebusywait.h"
++#include "rageframewait.h"
 +#pragma comment(lib, "psapi.lib")
 +
 +namespace rageprofiler
@@ -15146,7 +15147,7 @@ index 0000000..c4ef346
 +        if (!QueryPerformanceFrequency(&freq) || freq.QuadPart <= 0)
 +        { std::fclose(meta); std::fclose(frames); std::fclose(threads); std::fclose(memory); return 2; }
 +        frequency = freq.QuadPart; startQpc = Now();
-+        std::fprintf(meta, "RAGE IV 0.4 diagnostics\nPID=%lu\nSamplerTID=%lu\nQPCFrequency=%lld\nSampleMs=%d\nDurationMinutes=%d\nHitchMs=%d\n",
++        std::fprintf(meta, "RAGE IV 0.6 diagnostics\nPID=%lu\nSamplerTID=%lu\nQPCFrequency=%lld\nSampleMs=%d\nDurationMinutes=%d\nHitchMs=%d\n",
 +            static_cast<unsigned long>(GetCurrentProcessId()), static_cast<unsigned long>(GetCurrentThreadId()), frequency, sampleMs, durationMinutes, hitchMs);
 +        std::fprintf(meta, "Profiler does not change scheduling or memory budgets. EndScene and game ticks are proxies, not displayed frames. work for endscene measures FusionFix callback only; game_tick work measures elapsed hook + engine tick, not exclusive CPU time.\n");
 +        std::fprintf(frames, "t_ms,event,tid,gameplay,previous_gameplay,interval_ms,hook_work_ms,hitch\n");
@@ -15220,6 +15221,7 @@ index 0000000..c4ef346
 +            {
 +                std::fprintf(meta, "t_ms=%.3f dropped=%ld\n", At(Now()), InterlockedCompareExchange(&dropped, 0, 0));
 +                ragebusywait::WriteStatus(meta, At(Now()));
++                rageframewait::WriteStatus(meta, At(Now()));
 +                if (summary) { stats[0].Write(summary, At(Now()), "game_tick"); stats[1].Write(summary, At(Now()), "endscene"); std::fflush(summary); }
 +                std::fflush(meta);
 +                nextStatus = Now() + frequency * 5;
@@ -15233,6 +15235,7 @@ index 0000000..c4ef346
 +        if (gpuFile) std::fclose(gpuFile);
 +        if (nvmlFile) std::fclose(nvmlFile);
 +        ragebusywait::WriteStatus(meta, At(Now()));
++        rageframewait::WriteStatus(meta, At(Now()));
 +        std::fprintf(meta, "DurationMs=%.3f\nDroppedEvents=%ld\nFinished=1\n", At(Now()), InterlockedCompareExchange(&dropped, 0, 0));
 +        std::fclose(frames); std::fclose(threads); std::fclose(memory); std::fclose(meta);
 +        return 0;
@@ -15654,4 +15657,137 @@ index 0000000..c4ef346
 +        }
 +        catch (...) { finish("hook_exception"); }
 +    }
++}
+--- a/source/framelimit.ixx
++++ b/source/framelimit.ixx
+@@ -3,6 +3,7 @@
+ #include <common.hxx>
+ #include <regex>
+ #include <mmsystem.h>
++#include "rageframewait.h"
+ #pragma comment(lib, "winmm.lib") // needed for timeBeginPeriod()/timeEndPeriod()
+ 
+ export module framelimit;
+@@ -32,7 +33,9 @@
+     double TIME_Frametime = 0.0;
+     float  fFPSLimit = 0.0f;
+     bool   bFpsLimitWasUpdated = false;
++    bool   bHighResolutionWait = false;
+ public:
++    void SetHighResolutionWait(bool enabled) { bHighResolutionWait = enabled; }
+     void Init(FPSLimitMode mode, float fps_limit)
+     {
+         bFpsLimitWasUpdated = true;
+@@ -89,6 +92,8 @@
+             TIME_Ticks = millis_current;
+             return 1;
+         }
++        else if (bHighResolutionWait && rageframewait::TryWait(TIME_Frametime - millis_delta))
++            return 0; // Recheck the original QPC deadline, including after an early wake.
+         else if (TIME_Frametime - millis_delta > 2.0) // > 2ms
+             Sleep(1); // Sleep for ~1ms
+         else
+@@ -194,6 +199,10 @@
+ 
+             //[FRAMELIMIT]
+             nFrameLimitType = iniReader.ReadInteger("FRAMELIMIT", "FrameLimitType", 2);
++            const bool highResWait = nFrameLimitType == 2 && iniReader.ReadInteger("RAGEIVCPU", "HighResolutionFrameWait", 0) == 1;
++            // Only the ordinary FPS cap changes. All special limiter objects remain stock.
++            FpsLimiter.SetHighResolutionWait(highResWait);
++            rageframewait::Configure(highResWait);
+             fFpsLimit = static_cast<float>(iniReader.ReadInteger("FRAMELIMIT", "FpsLimit", -1));
+             fCutsceneFpsLimit = static_cast<float>(iniReader.ReadInteger("FRAMELIMIT", "CutsceneFpsLimit", 0));
+             fScriptCutsceneFpsLimit = static_cast<float>(iniReader.ReadInteger("FRAMELIMIT", "ScriptCutsceneFpsLimit", 0));
+--- /dev/null
++++ b/source/rageframewait.h
+@@ -0,0 +1,90 @@
++#pragma once
++// RAGE IV v0.6: opt-in high-resolution wait for the ordinary FusionFix cap.
++// Only called by the existing accurate limiter, never from a new engine hook.
++#include <Windows.h>
++#include <cstdio>
++
++namespace rageframewait
++{
++    // state: 0 not attempted, 1 ready, -1 unavailable or failed.
++    inline volatile LONG state = 0, waits = 0, failures = 0;
++    inline volatile LONG requested = 0;
++    inline HANDLE timer = nullptr;
++    inline volatile LONG ownerTid = 0;
++    using CreateFn = HANDLE (WINAPI*)(LPSECURITY_ATTRIBUTES, LPCWSTR, DWORD, DWORD);
++    using SetFn = BOOL (WINAPI*)(HANDLE, const LARGE_INTEGER*, LONG, PTIMERAPCROUTINE, LPVOID, BOOL);
++    using WaitFn = DWORD (WINAPI*)(HANDLE, DWORD);
++    inline SetFn setTimer = nullptr;
++    inline WaitFn waitTimer = nullptr;
++
++    // Negative values are relative deadlines, in 100-ns units. Leave a short
++    // tail for the existing QPC recheck/yield; do not alter its time base.
++    inline constexpr LONGLONG DueTime(double remainingMs)
++    {
++        return remainingMs >= 0.8 && remainingMs <= 100.0
++            ? -static_cast<LONGLONG>((remainingMs - 0.25) * 10000.0) : 0;
++    }
++    inline void Configure(bool enabled)
++    {
++        InterlockedExchange(&requested, enabled ? 1 : 0);
++    }
++    inline void WriteStatus(FILE* f, double ms)
++    {
++        if (!f) return;
++        std::fprintf(f, "FrameWait t_ms=%.3f requested=%ld state=%ld waits=%ld failures=%ld\n", ms,
++            InterlockedCompareExchange(&requested, 0, 0), InterlockedCompareExchange(&state, 0, 0),
++            InterlockedCompareExchange(&waits, 0, 0), InterlockedCompareExchange(&failures, 0, 0));
++    }
++    inline bool TryWait(double remainingMs)
++    {
++        const auto due = DueTime(remainingMs);
++        if (!due) return false;
++        LONG s = InterlockedCompareExchange(&state, 0, 0);
++        if (s < 0) return false;
++        const DWORD error = GetLastError();
++        const DWORD tid = GetCurrentThreadId();
++        // This limiter is already single-caller in FusionFix. Fail closed if
++        // another thread uses it, rather than sharing a live timer between them.
++        const LONG previousOwner = InterlockedCompareExchange(&ownerTid, static_cast<LONG>(tid), 0);
++        if (previousOwner && static_cast<DWORD>(previousOwner) != tid) { SetLastError(error); return false; }
++        s = InterlockedCompareExchange(&state, 0, 0);
++        if (s < 0) { SetLastError(error); return false; }
++        if (s == 0)
++        {
++            const HMODULE kernel = GetModuleHandleW(L"kernel32.dll");
++            const auto create = kernel ? reinterpret_cast<CreateFn>(GetProcAddress(kernel, "CreateWaitableTimerExW")) : nullptr;
++            setTimer = kernel ? reinterpret_cast<SetFn>(GetProcAddress(kernel, "SetWaitableTimer")) : nullptr;
++            waitTimer = kernel ? reinterpret_cast<WaitFn>(GetProcAddress(kernel, "WaitForSingleObject")) : nullptr;
++            // High-resolution flag (Windows 10 1803+). No fallback to a low-
++            // resolution timer: old systems use the unchanged Sleep path.
++            if (create && setTimer && waitTimer)
++                timer = create(nullptr, nullptr, 0x00000002u, TIMER_MODIFY_STATE | SYNCHRONIZE);
++            if (!timer)
++            {
++                InterlockedExchange(&state, -1);
++                InterlockedIncrement(&failures);
++                SetLastError(error);
++                return false;
++            }
++            InterlockedExchange(&state, 1);
++        }
++        LARGE_INTEGER delay{};
++        delay.QuadPart = due;
++        // One-shot timer; a bounded wait protects against a broken timer/API.
++        const DWORD timeout = static_cast<DWORD>(remainingMs) + 20;
++        if (!setTimer(timer, &delay, 0, nullptr, nullptr, FALSE) || waitTimer(timer, timeout) != WAIT_OBJECT_0)
++        {
++            InterlockedIncrement(&failures);
++            InterlockedExchange(&state, -1);
++            CloseHandle(timer);
++            timer = nullptr;
++            SetLastError(error);
++            return false;
++        }
++        InterlockedIncrement(&waits);
++        SetLastError(error);
++        return true;
++    }
++    // A single successful timer is retained for process lifetime. No handle
++    // teardown or wait in DllMain, where the limiter could still be running.
 +}
