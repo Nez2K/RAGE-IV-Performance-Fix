@@ -14926,7 +14926,7 @@ index 0000000..c4ef346
 +}
 --- /dev/null
 +++ b/source/rageprofiler.h
-@@ -0,0 +1,353 @@
+@@ -0,0 +1,354 @@
 +#pragma once
 +// RAGE IV v0.4 diagnostic-only sampler. No new affinity, priority or engine patches.
 +#include <Windows.h>
@@ -14940,7 +14940,7 @@ index 0000000..c4ef346
 +#include <process.h>
 +#include "ragegpu.h"
 +#include "ragebusywait.h"
-+#include "rageframewait.h"
++#include "ragelodstats.h"
 +#pragma comment(lib, "psapi.lib")
 +
 +namespace rageprofiler
@@ -14964,7 +14964,7 @@ index 0000000..c4ef346
 +    inline double Ms(LONGLONG ticks) { return 1000.0 * double(ticks) / double(frequency); }
 +    inline double At(LONGLONG stamp) { return Ms(stamp - startQpc); }
 +    inline bool Enabled() { return InterlockedCompareExchange(&enabled, 0, 0) != 0; }
-+    inline void Stop() { InterlockedExchange(&stopRequested, 1); InterlockedExchange(&enabled, 0); }
++    inline void Stop() { ragelodstats::measuring.store(false, std::memory_order_relaxed); InterlockedExchange(&stopRequested, 1); InterlockedExchange(&enabled, 0); }
 +
 +    inline void Record(int kind, LONGLONG stamp, LONGLONG work, int active)
 +    {
@@ -15147,14 +15147,14 @@ index 0000000..c4ef346
 +        if (!QueryPerformanceFrequency(&freq) || freq.QuadPart <= 0)
 +        { std::fclose(meta); std::fclose(frames); std::fclose(threads); std::fclose(memory); return 2; }
 +        frequency = freq.QuadPart; startQpc = Now();
-+        std::fprintf(meta, "RAGE IV 0.6 diagnostics\nPID=%lu\nSamplerTID=%lu\nQPCFrequency=%lld\nSampleMs=%d\nDurationMinutes=%d\nHitchMs=%d\n",
++        std::fprintf(meta, "RAGE IV 0.4 diagnostics\nPID=%lu\nSamplerTID=%lu\nQPCFrequency=%lld\nSampleMs=%d\nDurationMinutes=%d\nHitchMs=%d\n",
 +            static_cast<unsigned long>(GetCurrentProcessId()), static_cast<unsigned long>(GetCurrentThreadId()), frequency, sampleMs, durationMinutes, hitchMs);
 +        std::fprintf(meta, "Profiler does not change scheduling or memory budgets. EndScene and game ticks are proxies, not displayed frames. work for endscene measures FusionFix callback only; game_tick work measures elapsed hook + engine tick, not exclusive CPU time.\n");
 +        std::fprintf(frames, "t_ms,event,tid,gameplay,previous_gameplay,interval_ms,hook_work_ms,hitch\n");
 +        std::fprintf(threads, "t_ms,tid,window_ms,cpu_ms,cpu_pct_one_core,priority,affinity_valid,group,affinity_hex,name\n");
 +        std::fprintf(memory, "t_ms,process_memory_valid,private_bytes,working_set_bytes,page_faults,free_va_bytes,largest_free_bytes,committed_va_bytes,scan_end,regions,system_memory_valid,system_available_bytes,io_valid,read_bytes,write_bytes,read_operations\n");
 +        std::fflush(meta); std::fflush(frames); std::fflush(threads); std::fflush(memory);
-+        if (!InterlockedCompareExchange(&stopRequested, 0, 0)) InterlockedExchange(&enabled, 1);
++        if (!InterlockedCompareExchange(&stopRequested, 0, 0)) { InterlockedExchange(&enabled, 1); ragelodstats::measuring.store(true, std::memory_order_relaxed); }
 +        std::map<DWORD, ThreadSample> prior;
 +        TimingStats stats[2]{};
 +        FILE* summary = nullptr;
@@ -15221,7 +15221,7 @@ index 0000000..c4ef346
 +            {
 +                std::fprintf(meta, "t_ms=%.3f dropped=%ld\n", At(Now()), InterlockedCompareExchange(&dropped, 0, 0));
 +                ragebusywait::WriteStatus(meta, At(Now()));
-+                rageframewait::WriteStatus(meta, At(Now()));
++                ragelodstats::WriteStatus(meta, At(Now()), frequency);
 +                if (summary) { stats[0].Write(summary, At(Now()), "game_tick"); stats[1].Write(summary, At(Now()), "endscene"); std::fflush(summary); }
 +                std::fflush(meta);
 +                nextStatus = Now() + frequency * 5;
@@ -15229,13 +15229,14 @@ index 0000000..c4ef346
 +            Sleep(DWORD(sampleMs));
 +        }
 +        } catch (...) { std::fprintf(meta, "Sampler exception; diagnostics stopped.\n"); }
++        ragelodstats::measuring.store(false, std::memory_order_relaxed);
 +        InterlockedExchange(&enabled, 0);
 +        Drain(frames, stats);
 +        if (summary) { stats[0].Write(summary, At(Now()), "game_tick"); stats[1].Write(summary, At(Now()), "endscene"); std::fclose(summary); }
 +        if (gpuFile) std::fclose(gpuFile);
 +        if (nvmlFile) std::fclose(nvmlFile);
 +        ragebusywait::WriteStatus(meta, At(Now()));
-+        rageframewait::WriteStatus(meta, At(Now()));
++                ragelodstats::WriteStatus(meta, At(Now()), frequency);
 +        std::fprintf(meta, "DurationMs=%.3f\nDroppedEvents=%ld\nFinished=1\n", At(Now()), InterlockedCompareExchange(&dropped, 0, 0));
 +        std::fclose(frames); std::fclose(threads); std::fclose(memory); std::fclose(meta);
 +        return 0;
@@ -15658,136 +15659,155 @@ index 0000000..c4ef346
 +        catch (...) { finish("hook_exception"); }
 +    }
 +}
---- a/source/framelimit.ixx
-+++ b/source/framelimit.ixx
-@@ -3,6 +3,7 @@
+--- a/source/lodlights.ixx
++++ b/source/lodlights.ixx
+@@ -2,6 +2,8 @@
+ 
  #include <common.hxx>
- #include <regex>
- #include <mmsystem.h>
-+#include "rageframewait.h"
- #pragma comment(lib, "winmm.lib") // needed for timeBeginPeriod()/timeEndPeriod()
+ #include <ranges>
++#include "ragelodrange.h"
++#include "ragelodstats.h"
  
- export module framelimit;
-@@ -32,7 +33,9 @@
-     double TIME_Frametime = 0.0;
-     float  fFPSLimit = 0.0f;
-     bool   bFpsLimitWasUpdated = false;
-+    bool   bHighResolutionWait = false;
- public:
-+    void SetHighResolutionWait(bool enabled) { bHighResolutionWait = enabled; }
-     void Init(FPSLimitMode mode, float fps_limit)
-     {
-         bFpsLimitWasUpdated = true;
-@@ -89,6 +92,8 @@
-             TIME_Ticks = millis_current;
-             return 1;
-         }
-+        else if (bHighResolutionWait && rageframewait::TryWait(TIME_Frametime - millis_delta))
-+            return 0; // Recheck the original QPC deadline, including after an early wake.
-         else if (TIME_Frametime - millis_delta > 2.0) // > 2ms
-             Sleep(1); // Sleep for ~1ms
-         else
-@@ -194,6 +199,10 @@
+ export module lodlights;
  
-             //[FRAMELIMIT]
-             nFrameLimitType = iniReader.ReadInteger("FRAMELIMIT", "FrameLimitType", 2);
-+            const bool highResWait = nFrameLimitType == 2 && iniReader.ReadInteger("RAGEIVCPU", "HighResolutionFrameWait", 0) == 1;
-+            // Only the ordinary FPS cap changes. All special limiter objects remain stock.
-+            FpsLimiter.SetHighResolutionWait(highResWait);
-+            rageframewait::Configure(highResWait);
-             fFpsLimit = static_cast<float>(iniReader.ReadInteger("FRAMELIMIT", "FpsLimit", -1));
-             fCutsceneFpsLimit = static_cast<float>(iniReader.ReadInteger("FRAMELIMIT", "CutsceneFpsLimit", 0));
-             fScriptCutsceneFpsLimit = static_cast<float>(iniReader.ReadInteger("FRAMELIMIT", "ScriptCutsceneFpsLimit", 0));
---- /dev/null
-+++ b/source/rageframewait.h
-@@ -0,0 +1,90 @@
-+#pragma once
-+// RAGE IV v0.6: opt-in high-resolution wait for the ordinary FusionFix cap.
-+// Only called by the existing accurate limiter, never from a new engine hook.
-+#include <Windows.h>
-+#include <cstdio>
-+
-+namespace rageframewait
-+{
-+    // state: 0 not attempted, 1 ready, -1 unavailable or failed.
-+    inline volatile LONG state = 0, waits = 0, failures = 0;
-+    inline volatile LONG requested = 0;
-+    inline HANDLE timer = nullptr;
-+    inline volatile LONG ownerTid = 0;
-+    using CreateFn = HANDLE (WINAPI*)(LPSECURITY_ATTRIBUTES, LPCWSTR, DWORD, DWORD);
-+    using SetFn = BOOL (WINAPI*)(HANDLE, const LARGE_INTEGER*, LONG, PTIMERAPCROUTINE, LPVOID, BOOL);
-+    using WaitFn = DWORD (WINAPI*)(HANDLE, DWORD);
-+    inline SetFn setTimer = nullptr;
-+    inline WaitFn waitTimer = nullptr;
-+
-+    // Negative values are relative deadlines, in 100-ns units. Leave a short
-+    // tail for the existing QPC recheck/yield; do not alter its time base.
-+    inline constexpr LONGLONG DueTime(double remainingMs)
+@@ -488,8 +490,48 @@
+     float fCoronaFarClip;
+     Natives::GetCamFarClip(currentCamera, &fCoronaFarClip);
+ 
+-    for (const auto& lamppost : m_Lampposts)
+-    {
++    // Deferred, opt-in. The vector is populated during the existing WPL loading pass;
++    // this cache never moves lights (their addresses are corona IDs).
++    static const bool useRangeBlocks = []() {
++        CIniReader ini("");
++        return ini.ReadInteger("RAGEIVRender", "CullDistantLightBlocks", 0) == 1;
++    }();
++    const auto count = m_Lampposts.size();
++    ragelodstats::Pass stats(count);
++    static std::vector<ragelodrange::Bounds> blocks;
++    static std::size_t cachedCount = 0;
++    static const CLamppostInfo* cachedData = nullptr;
++    static bool cacheFailed = false;
++    if (!count) { cachedCount = 0; cachedData = nullptr; }
++    bool useBlocks = useRangeBlocks && !cacheFailed && count != 0;
++    if (useBlocks && (cachedCount != count || cachedData != m_Lampposts.data()))
 +    {
-+        return remainingMs >= 0.8 && remainingMs <= 100.0
-+            ? -static_cast<LONGLONG>((remainingMs - 0.25) * 10000.0) : 0;
-+    }
-+    inline void Configure(bool enabled)
-+    {
-+        InterlockedExchange(&requested, enabled ? 1 : 0);
-+    }
-+    inline void WriteStatus(FILE* f, double ms)
-+    {
-+        if (!f) return;
-+        std::fprintf(f, "FrameWait t_ms=%.3f requested=%ld state=%ld waits=%ld failures=%ld\n", ms,
-+            InterlockedCompareExchange(&requested, 0, 0), InterlockedCompareExchange(&state, 0, 0),
-+            InterlockedCompareExchange(&waits, 0, 0), InterlockedCompareExchange(&failures, 0, 0));
-+    }
-+    inline bool TryWait(double remainingMs)
-+    {
-+        const auto due = DueTime(remainingMs);
-+        if (!due) return false;
-+        LONG s = InterlockedCompareExchange(&state, 0, 0);
-+        if (s < 0) return false;
-+        const DWORD error = GetLastError();
-+        const DWORD tid = GetCurrentThreadId();
-+        // This limiter is already single-caller in FusionFix. Fail closed if
-+        // another thread uses it, rather than sharing a live timer between them.
-+        const LONG previousOwner = InterlockedCompareExchange(&ownerTid, static_cast<LONG>(tid), 0);
-+        if (previousOwner && static_cast<DWORD>(previousOwner) != tid) { SetLastError(error); return false; }
-+        s = InterlockedCompareExchange(&state, 0, 0);
-+        if (s < 0) { SetLastError(error); return false; }
-+        if (s == 0)
++        try
 +        {
-+            const HMODULE kernel = GetModuleHandleW(L"kernel32.dll");
-+            const auto create = kernel ? reinterpret_cast<CreateFn>(GetProcAddress(kernel, "CreateWaitableTimerExW")) : nullptr;
-+            setTimer = kernel ? reinterpret_cast<SetFn>(GetProcAddress(kernel, "SetWaitableTimer")) : nullptr;
-+            waitTimer = kernel ? reinterpret_cast<WaitFn>(GetProcAddress(kernel, "WaitForSingleObject")) : nullptr;
-+            // High-resolution flag (Windows 10 1803+). No fallback to a low-
-+            // resolution timer: old systems use the unchanged Sleep path.
-+            if (create && setTimer && waitTimer)
-+                timer = create(nullptr, nullptr, 0x00000002u, TIMER_MODIFY_STATE | SYNCHRONIZE);
-+            if (!timer)
++            blocks.assign((count + ragelodrange::BlockSize - 1) / ragelodrange::BlockSize, ragelodrange::Bounds{});
++            for (std::size_t i = 0; i < count; ++i)
 +            {
-+                InterlockedExchange(&state, -1);
-+                InterlockedIncrement(&failures);
-+                SetLastError(error);
-+                return false;
++                const auto& l = m_Lampposts[i];
++                blocks[i / ragelodrange::BlockSize].Add(l.vecPos.x, l.vecPos.y, l.vecPos.z, l.nNoDistance != 0);
 +            }
-+            InterlockedExchange(&state, 1);
++            cachedCount = count;
++            cachedData = m_Lampposts.data();
 +        }
-+        LARGE_INTEGER delay{};
-+        delay.QuadPart = due;
-+        // One-shot timer; a bounded wait protects against a broken timer/API.
-+        const DWORD timeout = static_cast<DWORD>(remainingMs) + 20;
-+        if (!setTimer(timer, &delay, 0, nullptr, nullptr, FALSE) || waitTimer(timer, timeout) != WAIT_OBJECT_0)
-+        {
-+            InterlockedIncrement(&failures);
-+            InterlockedExchange(&state, -1);
-+            CloseHandle(timer);
-+            timer = nullptr;
-+            SetLastError(error);
-+            return false;
-+        }
-+        InterlockedIncrement(&waits);
-+        SetLastError(error);
-+        return true;
++        catch (...) { cacheFailed = true; useBlocks = false; }
 +    }
-+    // A single successful timer is retained for process lifetime. No handle
-+    // teardown or wait in DllMain, where the limiter could still be running.
++    ragelodstats::mode.store(useBlocks ? 1 : (useRangeBlocks && cacheFailed ? 2 : 0), std::memory_order_relaxed);
++    const auto step = useBlocks ? ragelodrange::BlockSize : count;
++    for (std::size_t first = 0; first < count; first += step)
++    {
++        const auto end = first + std::min(step, count - first);
++        if (useBlocks && blocks[first / ragelodrange::BlockSize].Outside(camPos.x, camPos.y, camPos.z, fCoronaFarClip))
++        {
++            stats.skipped += end - first;
++            continue;
++        }
++        for (std::size_t i = first; i < end; ++i)
++        {
++        const auto& lamppost = m_Lampposts[i];
+         // Check height bounds
+         if (lamppost.vecPos.z < -15.0f || lamppost.vecPos.z > 1030.0f)
+             continue;
+@@ -597,6 +639,7 @@
+                     finalSize,
+                     0.0, 0.0, 0, 0.0, 0, 0, 0);
+             }
++        }
+         }
+     }
+ }
+--- /dev/null
++++ b/source/ragelodrange.h
+@@ -0,0 +1,39 @@
++#pragma once
++// Conservative broad-phase rejection. Never reorders lights or changes their IDs.
++#include <cmath>
++#include <limits>
++#include <cstddef>
++
++namespace ragelodrange
++{
++    inline constexpr std::size_t BlockSize = 64;
++    struct Bounds
++    {
++        float lo[3] = { std::numeric_limits<float>::max(), std::numeric_limits<float>::max(), std::numeric_limits<float>::max() };
++        float hi[3] = { -std::numeric_limits<float>::max(), -std::numeric_limits<float>::max(), -std::numeric_limits<float>::max() };
++        bool bypass = false;
++        void Add(float x, float y, float z, bool noDistance)
++        {
++            if (noDistance || !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) { bypass = true; return; }
++            const float p[3] = {x, y, z};
++            for (int i = 0; i < 3; ++i) { if (p[i] < lo[i]) lo[i] = p[i]; if (p[i] > hi[i]) hi[i] = p[i]; }
++        }
++        bool Outside(float x, float y, float z, float farClip) const
++        {
++            if (bypass || !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) || !std::isfinite(farClip)) return false;
++            const double r = std::abs(double(farClip));
++            // Stay comfortably outside the original float boundary; leave unusual ranges to the original loop.
++            if (r > 10000000.0) return false;
++            const double safe = r + 1.0 + r * 0.0001;
++            const float p[3] = {x, y, z};
++            double d2 = 0.0;
++            for (int i = 0; i < 3; ++i)
++            {
++                if (lo[i] > hi[i]) return false;
++                const double d = p[i] < lo[i] ? double(lo[i]) - p[i] : p[i] > hi[i] ? double(p[i]) - hi[i] : 0.0;
++                d2 += d * d;
++            }
++            return d2 > safe * safe;
++        }
++    };
++}
+--- /dev/null
++++ b/source/ragelodstats.h
+@@ -0,0 +1,37 @@
++#pragma once
++#include <Windows.h>
++#include <atomic>
++#include <cstdio>
++#include <cstddef>
++
++namespace ragelodstats
++{
++    inline std::atomic<bool> measuring{false};
++    inline std::atomic<int> mode{-1}; // -1 = renderer not reached; 0 = stock; 1 = active; 2 = fallback
++    inline std::atomic<unsigned long long> passes{0}, lights{0}, rejected{0}, ticks{0};
++    struct Pass
++    {
++        bool active = measuring.load(std::memory_order_relaxed);
++        LARGE_INTEGER start{};
++        std::size_t count, skipped = 0;
++        explicit Pass(std::size_t n) : count(n) { if (active && !QueryPerformanceCounter(&start)) active = false; }
++        ~Pass()
++        {
++            if (!active) return;
++            LARGE_INTEGER end{};
++            if (!QueryPerformanceCounter(&end) || end.QuadPart < start.QuadPart) return;
++            lights.fetch_add(count, std::memory_order_relaxed);
++            rejected.fetch_add(skipped, std::memory_order_relaxed);
++            ticks.fetch_add(static_cast<unsigned long long>(end.QuadPart - start.QuadPart), std::memory_order_relaxed);
++            passes.fetch_add(1, std::memory_order_relaxed);
++        }
++    };
++    inline void WriteStatus(FILE* f, double ms, LONGLONG frequency)
++    {
++        const auto n = passes.load(std::memory_order_relaxed);
++        const auto t = ticks.load(std::memory_order_relaxed);
++        std::fprintf(f, "LODRange t_ms=%.3f mode=%d passes=%llu lights=%llu rejected=%llu total_ms=%.3f mean_pass_ms=%.5f\n", ms,
++            mode.load(std::memory_order_relaxed), n, lights.load(std::memory_order_relaxed), rejected.load(std::memory_order_relaxed),
++            1000.0 * double(t) / double(frequency), n ? 1000.0 * double(t) / double(frequency) / double(n) : 0.0);
++    }
 +}
