@@ -14750,28 +14750,30 @@
          auto prefID = GetPrefIDByName(name);
          if (prefID) return Set(*prefID, value);
 diff --git a/source/dllmain.cpp b/source/dllmain.cpp
-index 150faeb..76e7a88 100644
+index 150faeb..4eaa500 100644
 --- a/source/dllmain.cpp
 +++ b/source/dllmain.cpp
-@@ -1,4 +1,5 @@
+@@ -1,4 +1,6 @@
  #include <common.hxx>
 +#include "rageprofiler.h"
++#include "rageaffinity.h"
  
  import common;
  import comvars;
-@@ -10,6 +11,11 @@ std::vector<std::future<void>> initializationFutures;
+@@ -10,6 +12,12 @@ std::vector<std::future<void>> initializationFutures;
  injector::hook_back<void(*)()> hbCGameProcess;
  void CGameProcessHook()
  {
-+    const bool active = rageprofiler::Enabled() && CTimer::ms_bUserPause && CTimer::ms_bScriptPause
++    const bool active = (rageprofiler::Enabled() || rageaffinity::Pending()) && CTimer::ms_bUserPause && CTimer::ms_bScriptPause
 +        && !*CTimer::ms_bUserPause && !*CTimer::ms_bScriptPause
 +        && CMenuManager::m_MenuActive && !*CMenuManager::m_MenuActive
 +        && CMenuManager::bLoadscreenShown && !*CMenuManager::bLoadscreenShown && !bLoadingShown;
++    rageaffinity::ApplyOnce(active);
 +    const auto profileTick = rageprofiler::BeginTick(active);
      if (CTimer::ms_bUserPause && CTimer::ms_bScriptPause)
      {
          if (!*CTimer::ms_bUserPause && !*CTimer::ms_bScriptPause)
-@@ -39,7 +45,8 @@ void CGameProcessHook()
+@@ -39,11 +47,13 @@ void CGameProcessHook()
              FusionFix::onMenuDrawingEvent().executeAll();
      }
  
@@ -14781,7 +14783,12 @@ index 150faeb..76e7a88 100644
  }
  
  void Init()
-@@ -72,6 +79,7 @@ void Init()
+ {
++    try { rageaffinity::Configure(); } catch (...) { InterlockedExchange(&rageaffinity::state, 0); }
+     auto pattern = hook::pattern("E8 ? ? ? ? E8 ? ? ? ? E8 ? ? ? ? B9 ? ? ? ? E8 ? ? ? ? E8 ? ? ? ? E8 ? ? ? ? E8 ? ? ? ? B9");
+     hbCGameProcess.fun = injector::MakeCALL(pattern.get_first(0), CGameProcessHook, true).get();
+ 
+@@ -72,6 +82,7 @@ void Init()
              void operator()(injector::reg_pack& regs)
              {
                  *(LPDIRECT3DDEVICE9*)&regs.eax = *Direct3DDevice;
@@ -14789,7 +14796,7 @@ index 150faeb..76e7a88 100644
                  FusionFix::onEndScene().executeAll();
              }
          }; injector::MakeInline<AuxEndSceneHook>(pattern.get_first(0));
-@@ -104,6 +112,7 @@ void Init()
+@@ -104,6 +115,7 @@ void Init()
              void operator()(injector::reg_pack& regs)
              {
                  *(LPDIRECT3DDEVICE9*)&regs.eax = *Direct3DDevice;
@@ -14797,7 +14804,7 @@ index 150faeb..76e7a88 100644
                  FusionFix::onEndScene().executeAll();
              }
          }; injector::MakeInline<AuxEndSceneHook>(pattern.get_first(0));
-@@ -130,6 +139,7 @@ void Init()
+@@ -130,6 +142,7 @@ void Init()
      initializationFutures = FusionFix::onInitEventAsync().executeAllAsync();
  
      FusionFix::onInitEvent().executeAll();
@@ -14805,7 +14812,7 @@ index 150faeb..76e7a88 100644
  }
  
  extern "C"
-@@ -152,6 +162,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID lpReserved)
+@@ -152,6 +165,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID lpReserved)
      }
      if (reason == DLL_PROCESS_DETACH)
      {
@@ -14813,6 +14820,94 @@ index 150faeb..76e7a88 100644
          FusionFix::onShutdownEvent().executeAll();
      }
      return TRUE;
+diff --git a/source/rageaffinity.h b/source/rageaffinity.h
+new file mode 100644
+index 0000000..6839a5c
+--- /dev/null
++++ b/source/rageaffinity.h
+@@ -0,0 +1,82 @@
++#pragma once
++// RAGE IV v0.3: opt-in, one-shot game-loop affinity experiment.
++// Include after common.hxx. No machine-code patches, priorities or other threads.
++#include <Windows.h>
++#include <cstdio>
++#include <cwchar>
++
++namespace rageaffinity
++{
++    // 0 = off, 1 = pending, 2 = attempted. Published before installing the game-loop hook.
++    inline volatile LONG state = 0;
++    inline void Configure()
++    {
++        CIniReader ini("");
++        InterlockedExchange(&state, ini.ReadInteger("RAGEIVCPU", "UnlockGameThread", 0) == 1 ? 1 : 0);
++    }
++    inline bool Pending() { return InterlockedCompareExchange(&state, 0, 0) == 1; }
++
++    inline FILE* OpenLog()
++    {
++        HMODULE self = nullptr;
++        if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
++            reinterpret_cast<LPCWSTR>(&OpenLog), &self)) return nullptr;
++        wchar_t path[MAX_PATH]{};
++        const DWORD n = GetModuleFileNameW(self, path, MAX_PATH);
++        if (!n || n >= MAX_PATH) return nullptr;
++        wchar_t* slash = wcsrchr(path, L'\\');
++        if (!slash) return nullptr;
++        const size_t remaining = MAX_PATH - static_cast<size_t>(slash + 1 - path);
++        if (wcscpy_s(slash + 1, remaining, L"RAGEIV-affinity.log") != 0) return nullptr;
++        FILE* f = nullptr;
++        if (_wfopen_s(&f, path, L"wb") != 0) return nullptr;
++        return f;
++    }
++
++    inline void ApplyOnce(bool active)
++    {
++        if (!active || !Pending() || InterlockedCompareExchange(&state, 2, 1) != 1) return;
++        // Do not modify scheduling if the outcome cannot be logged.
++        FILE* f = OpenLog();
++        if (!f) return;
++        std::fprintf(f, "RAGE IV v0.3 affinity experiment\nPID=%lu\nTID=%lu\n",
++            static_cast<unsigned long>(GetCurrentProcessId()), static_cast<unsigned long>(GetCurrentThreadId()));
++        const auto finish = [f](const char* result) { std::fprintf(f, "Result=%s\n", result); std::fclose(f); };
++        const auto logError = [f](const char* api, DWORD error) {
++            std::fprintf(f, "%s error=%lu\n", api, static_cast<unsigned long>(error));
++        };
++        if (GetActiveProcessorGroupCount() != 1) { finish("skipped_multiple_processor_groups"); return; }
++        DWORD_PTR process = 0, system = 0;
++        if (!GetProcessAffinityMask(GetCurrentProcess(), &process, &system))
++        { logError("GetProcessAffinityMask", GetLastError()); finish("skipped_process_query_failed"); return; }
++        GROUP_AFFINITY before{};
++        if (!GetThreadGroupAffinity(GetCurrentThread(), &before))
++        { logError("GetThreadGroupAffinity", GetLastError()); finish("skipped_thread_query_failed"); return; }
++        std::fprintf(f, "ProcessMask=%llX\nSystemMask=%llX\nOriginalMask=%llX\nGroup=%u\n",
++            static_cast<unsigned long long>(process), static_cast<unsigned long long>(system),
++            static_cast<unsigned long long>(before.Mask), unsigned(before.Group));
++        // Only relax the restriction actually observed in v0.2. Honor the process's allowed mask.
++        if (before.Group != 0 || before.Mask != 1) { finish("skipped_unexpected_thread_mask"); return; }
++        if (!(process & 1) || !(process & (process - 1)) || (process & system) != process)
++        { finish("skipped_unsuitable_process_mask"); return; }
++        if (std::fflush(f) != 0 || std::ferror(f)) { std::fclose(f); return; }
++        const DWORD_PTR previous = SetThreadAffinityMask(GetCurrentThread(), process);
++        if (!previous) { logError("SetThreadAffinityMask", GetLastError()); finish("set_failed"); return; }
++        std::fprintf(f, "SetReturnedPreviousMask=%llX\nRequestedMask=%llX\n",
++            static_cast<unsigned long long>(previous), static_cast<unsigned long long>(process));
++        GROUP_AFFINITY after{};
++        const BOOL queried = GetThreadGroupAffinity(GetCurrentThread(), &after);
++        if (!queried) logError("GetThreadGroupAffinity_after", GetLastError());
++        if (queried) std::fprintf(f, "ObservedMask=%llX\nObservedGroup=%u\n",
++            static_cast<unsigned long long>(after.Mask), unsigned(after.Group));
++        if (previous != before.Mask || !queried || after.Group != 0 || after.Mask != process)
++        {
++            // Unexpected state: attempt to restore the actual mask returned by Windows.
++            const DWORD_PTR restored = SetThreadAffinityMask(GetCurrentThread(), previous);
++            if (!restored) logError("RestoreAffinity", GetLastError());
++            finish(restored ? "verification_failed_restored" : "verification_failed_restore_failed");
++            return;
++        }
++        finish("applied_verified");
++    }
++}
 diff --git a/source/rageprofiler.h b/source/rageprofiler.h
 new file mode 100644
 index 0000000..cf03d0a
