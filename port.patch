@@ -14749,3 +14749,333 @@
      {
          auto prefID = GetPrefIDByName(name);
          if (prefID) return Set(*prefID, value);
+diff --git a/source/dllmain.cpp b/source/dllmain.cpp
+index 150faeb..76e7a88 100644
+--- a/source/dllmain.cpp
++++ b/source/dllmain.cpp
+@@ -1,4 +1,5 @@
+ #include <common.hxx>
++#include "rageprofiler.h"
+ 
+ import common;
+ import comvars;
+@@ -10,6 +11,11 @@ std::vector<std::future<void>> initializationFutures;
+ injector::hook_back<void(*)()> hbCGameProcess;
+ void CGameProcessHook()
+ {
++    const bool active = rageprofiler::Enabled() && CTimer::ms_bUserPause && CTimer::ms_bScriptPause
++        && !*CTimer::ms_bUserPause && !*CTimer::ms_bScriptPause
++        && CMenuManager::m_MenuActive && !*CMenuManager::m_MenuActive
++        && CMenuManager::bLoadscreenShown && !*CMenuManager::bLoadscreenShown && !bLoadingShown;
++    const auto profileTick = rageprofiler::BeginTick(active);
+     if (CTimer::ms_bUserPause && CTimer::ms_bScriptPause)
+     {
+         if (!*CTimer::ms_bUserPause && !*CTimer::ms_bScriptPause)
+@@ -39,7 +45,8 @@ void CGameProcessHook()
+             FusionFix::onMenuDrawingEvent().executeAll();
+     }
+ 
+-    return hbCGameProcess.fun();
++    hbCGameProcess.fun();
++    rageprofiler::EndTick(profileTick, active);
+ }
+ 
+ void Init()
+@@ -72,6 +79,7 @@ void Init()
+             void operator()(injector::reg_pack& regs)
+             {
+                 *(LPDIRECT3DDEVICE9*)&regs.eax = *Direct3DDevice;
++                rageprofiler::RenderTick();
+                 FusionFix::onEndScene().executeAll();
+             }
+         }; injector::MakeInline<AuxEndSceneHook>(pattern.get_first(0));
+@@ -104,6 +112,7 @@ void Init()
+             void operator()(injector::reg_pack& regs)
+             {
+                 *(LPDIRECT3DDEVICE9*)&regs.eax = *Direct3DDevice;
++                rageprofiler::RenderTick();
+                 FusionFix::onEndScene().executeAll();
+             }
+         }; injector::MakeInline<AuxEndSceneHook>(pattern.get_first(0));
+@@ -130,6 +139,7 @@ void Init()
+     initializationFutures = FusionFix::onInitEventAsync().executeAllAsync();
+ 
+     FusionFix::onInitEvent().executeAll();
++    try { rageprofiler::Start(); } catch (...) { rageprofiler::Stop(); }
+ }
+ 
+ extern "C"
+@@ -152,6 +162,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID lpReserved)
+     }
+     if (reason == DLL_PROCESS_DETACH)
+     {
++        rageprofiler::Stop();
+         FusionFix::onShutdownEvent().executeAll();
+     }
+     return TRUE;
+diff --git a/source/rageprofiler.h b/source/rageprofiler.h
+new file mode 100644
+index 0000000..cf03d0a
+--- /dev/null
++++ b/source/rageprofiler.h
+@@ -0,0 +1,260 @@
++#pragma once
++// RAGE IV v0.2 diagnostic-only sampler. No affinity, priority or engine patches.
++#include <Windows.h>
++#include <TlHelp32.h>
++#include <Psapi.h>
++#include <cstdio>
++#include <cstdint>
++#include <map>
++#include <string>
++#include <cwchar>
++#include <process.h>
++#pragma comment(lib, "psapi.lib")
++
++namespace rageprofiler
++{
++    inline constexpr unsigned Capacity = 4096;
++    struct Event { LONGLONG stamp, gap, work; DWORD tid; int kind, active, previousActive; };
++    struct Last { LONGLONG stamp = 0; DWORD tid = 0; int active = 0; };
++    inline SRWLOCK queueLock = SRWLOCK_INIT;
++    inline Event queue[Capacity]{};
++    inline unsigned readPos = 0, writePos = 0, count = 0;
++    inline Last last[2]{};
++    inline volatile LONG enabled = 0, stopRequested = 0, gameplay = 0, dropped = 0;
++    inline LONGLONG startQpc = 0, frequency = 1;
++    inline int sampleMs = 500, durationMinutes = 15, hitchMs = 25;
++    inline wchar_t directory[MAX_PATH]{};
++    inline bool started = false;
++
++    inline LONGLONG Now() { LARGE_INTEGER q{}; QueryPerformanceCounter(&q); return q.QuadPart; }
++    inline double Ms(LONGLONG ticks) { return 1000.0 * double(ticks) / double(frequency); }
++    inline double At(LONGLONG stamp) { return Ms(stamp - startQpc); }
++    inline bool Enabled() { return InterlockedCompareExchange(&enabled, 0, 0) != 0; }
++    inline void Stop() { InterlockedExchange(&stopRequested, 1); InterlockedExchange(&enabled, 0); }
++
++    inline void Record(int kind, LONGLONG stamp, LONGLONG work, int active)
++    {
++        if (!stamp || !Enabled()) return;
++        if (!TryAcquireSRWLockExclusive(&queueLock)) { InterlockedIncrement(&dropped); return; }
++        if (!Enabled()) { ReleaseSRWLockExclusive(&queueLock); return; }
++        const DWORD tid = GetCurrentThreadId();
++        auto& prev = last[kind];
++        if (prev.stamp && prev.tid == tid && stamp >= prev.stamp)
++        {
++            if (count < Capacity)
++            {
++                queue[writePos] = {stamp, stamp - prev.stamp, work, tid, kind, active, prev.active};
++                writePos = (writePos + 1) % Capacity;
++                ++count;
++            }
++            else InterlockedIncrement(&dropped);
++        }
++        prev = {stamp, tid, active};
++        ReleaseSRWLockExclusive(&queueLock);
++    }
++    inline LONGLONG BeginTick(bool active)
++    {
++        if (!Enabled()) return 0;
++        InterlockedExchange(&gameplay, active ? 1 : 0);
++        return Now();
++    }
++    inline void EndTick(LONGLONG stamp, bool active)
++    {
++        if (stamp) Record(0, stamp, Now() - stamp, active ? 1 : 0);
++    }
++    inline void RenderTick()
++    {
++        if (Enabled()) Record(1, Now(), 0, int(InterlockedCompareExchange(&gameplay, 0, 0)));
++    }
++    inline FILE* Open(const wchar_t* name)
++    {
++        const auto path = std::wstring(directory) + L"\\" + name;
++        FILE* f = nullptr;
++        if (_wfopen_s(&f, path.c_str(), L"wb") != 0) return nullptr;
++        return f;
++    }
++    inline unsigned long long Ft(const FILETIME& f)
++    { return (static_cast<unsigned long long>(f.dwHighDateTime) << 32) | f.dwLowDateTime; }
++    struct ThreadSample { unsigned long long created, cpu; LONGLONG stamp; };
++    inline void SampleThreads(FILE* f, std::map<DWORD, ThreadSample>& previous)
++    {
++        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
++        if (snap == INVALID_HANDLE_VALUE) return;
++        THREADENTRY32 te{}; te.dwSize = sizeof(te);
++        std::map<DWORD, ThreadSample> next;
++        const DWORD pid = GetCurrentProcessId();
++        using Desc = HRESULT (WINAPI*)(HANDLE, PWSTR*);
++        static const auto describe = reinterpret_cast<Desc>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetThreadDescription"));
++        for (BOOL ok = Thread32First(snap, &te); ok; te.dwSize = sizeof(te), ok = Thread32Next(snap, &te))
++        {
++            if (te.th32OwnerProcessID != pid) continue;
++            const DWORD tid = te.th32ThreadID;
++            HANDLE th = OpenThread(THREAD_QUERY_INFORMATION, FALSE, tid);
++            if (!th) th = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, tid);
++            if (!th) continue;
++            FILETIME c{}, e{}, k{}, u{};
++            if (GetThreadTimes(th, &c, &e, &k, &u))
++            {
++                const LONGLONG stamp = Now();
++                const unsigned long long cpu = Ft(k) + Ft(u), created = Ft(c);
++                auto it = previous.find(tid);
++                if (it != previous.end() && it->second.created == created && cpu >= it->second.cpu && stamp > it->second.stamp)
++                {
++                    const double wall = Ms(stamp - it->second.stamp);
++                    const double cpuMs = double(cpu - it->second.cpu) / 10000.0;
++                    GROUP_AFFINITY affinity{};
++                    const BOOL hasAffinity = GetThreadGroupAffinity(th, &affinity);
++                    char name[256]{};
++                    PWSTR desc = nullptr;
++                    if (describe && SUCCEEDED(describe(th, &desc)) && desc)
++                    {
++                        WideCharToMultiByte(CP_UTF8, 0, desc, -1, name, sizeof(name), nullptr, nullptr);
++                        name[sizeof(name)-1] = '\0';
++                        for (char& ch : name) if (ch == ',' || ch == '\r' || ch == '\n' || ch == '"') ch = ' ';
++                    }
++                    if (desc) LocalFree(desc);
++                    std::fprintf(f, "%.3f,%lu,%.3f,%.3f,%.2f,%d,%d,%u,%llX,%s\n", At(stamp),
++                        static_cast<unsigned long>(tid), wall, cpuMs, 100.0 * cpuMs / wall,
++                        GetThreadPriority(th), int(hasAffinity != FALSE), unsigned(affinity.Group),
++                        static_cast<unsigned long long>(affinity.Mask), name);
++                }
++                next[tid] = {created, cpu, stamp};
++            }
++            CloseHandle(th);
++        }
++        CloseHandle(snap);
++        previous.swap(next);
++    }
++    inline void SampleMemory(FILE* f)
++    {
++        PROCESS_MEMORY_COUNTERS_EX pm{}; pm.cb = sizeof(pm);
++        const BOOL memoryOk = GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pm), sizeof(pm));
++        IO_COUNTERS io{};
++        const BOOL ioOk = GetProcessIoCounters(GetCurrentProcess(), &io);
++        MEMORYSTATUSEX system{}; system.dwLength = sizeof(system);
++        const BOOL systemOk = GlobalMemoryStatusEx(&system);
++        unsigned long long addr = 0, free = 0, largest = 0, committed = 0;
++        unsigned regions = 0;
++        // Win32 LAA can address close to 4 GiB on 64-bit Windows. Report scanned extent too.
++        while (addr < 0x100000000ULL)
++        {
++            MEMORY_BASIC_INFORMATION mbi{};
++            if (!VirtualQuery(reinterpret_cast<const void*>(static_cast<uintptr_t>(addr)), &mbi, sizeof(mbi))) break;
++            const auto base = static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(mbi.BaseAddress));
++            const auto size = static_cast<unsigned long long>(mbi.RegionSize);
++            if (!size || base + size <= addr || base + size > 0x100000000ULL) break;
++            if (mbi.State == MEM_FREE) { free += size; if (size > largest) largest = size; }
++            if (mbi.State == MEM_COMMIT) committed += size;
++            addr = base + size; ++regions;
++        }
++        std::fprintf(f, "%.3f,%d,%llu,%llu,%lu,%llu,%llu,%llu,%llu,%u,%d,%llu,%d,%llu,%llu,%llu\n",
++            At(Now()), int(memoryOk != FALSE), static_cast<unsigned long long>(pm.PrivateUsage),
++            static_cast<unsigned long long>(pm.WorkingSetSize), static_cast<unsigned long>(pm.PageFaultCount),
++            free, largest, committed, addr, regions, int(systemOk != FALSE), static_cast<unsigned long long>(system.ullAvailPhys),
++            int(ioOk != FALSE), static_cast<unsigned long long>(io.ReadTransferCount),
++            static_cast<unsigned long long>(io.WriteTransferCount), static_cast<unsigned long long>(io.ReadOperationCount));
++    }
++    inline void Drain(FILE* f)
++    {
++        Event batch[Capacity]; unsigned n = 0;
++        AcquireSRWLockExclusive(&queueLock);
++        while (count) { batch[n++] = queue[readPos]; readPos = (readPos + 1) % Capacity; --count; }
++        ReleaseSRWLockExclusive(&queueLock);
++        for (unsigned i = 0; i < n; ++i)
++        {
++            const auto& e = batch[i];
++            std::fprintf(f, "%.3f,%s,%lu,%d,%d,%.3f,%.3f,%d\n", At(e.stamp), e.kind ? "endscene" : "game_tick",
++                static_cast<unsigned long>(e.tid), e.active, e.previousActive, Ms(e.gap), Ms(e.work),
++                int(Ms(e.gap) >= hitchMs));
++        }
++    }
++    inline unsigned __stdcall Worker(void*)
++    {
++        FILE* meta = Open(L"session.txt");
++        FILE* frames = Open(L"frames.csv");
++        FILE* threads = Open(L"threads.csv");
++        FILE* memory = Open(L"memory.csv");
++        if (!meta || !frames || !threads || !memory)
++        {
++            if (meta) { std::fprintf(meta, "Could not open all output files. Profiler disabled.\n"); std::fclose(meta); }
++            if (frames) std::fclose(frames);
++            if (threads) std::fclose(threads);
++            if (memory) std::fclose(memory);
++            return 1;
++        }
++        LARGE_INTEGER freq{};
++        if (!QueryPerformanceFrequency(&freq) || freq.QuadPart <= 0)
++        { std::fclose(meta); std::fclose(frames); std::fclose(threads); std::fclose(memory); return 2; }
++        frequency = freq.QuadPart; startQpc = Now();
++        std::fprintf(meta, "RAGE IV 0.2 diagnostics\nPID=%lu\nSamplerTID=%lu\nQPCFrequency=%lld\nSampleMs=%d\nDurationMinutes=%d\nHitchMs=%d\n",
++            static_cast<unsigned long>(GetCurrentProcessId()), static_cast<unsigned long>(GetCurrentThreadId()), frequency, sampleMs, durationMinutes, hitchMs);
++        std::fprintf(meta, "No scheduling or memory-budget patches. EndScene and game ticks are proxies, not displayed frames.\n");
++        std::fprintf(frames, "t_ms,event,tid,gameplay,previous_gameplay,interval_ms,hook_work_ms,hitch\n");
++        std::fprintf(threads, "t_ms,tid,window_ms,cpu_ms,cpu_pct_one_core,priority,affinity_valid,group,affinity_hex,name\n");
++        std::fprintf(memory, "t_ms,process_memory_valid,private_bytes,working_set_bytes,page_faults,free_va_bytes,largest_free_bytes,committed_va_bytes,scan_end,regions,system_memory_valid,system_available_bytes,io_valid,read_bytes,write_bytes,read_operations\n");
++        std::fflush(meta); std::fflush(frames); std::fflush(threads); std::fflush(memory);
++        if (!InterlockedCompareExchange(&stopRequested, 0, 0)) InterlockedExchange(&enabled, 1);
++        std::map<DWORD, ThreadSample> prior;
++        auto nextMemory = startQpc;
++        const auto deadline = startQpc + frequency * durationMinutes * 60LL;
++        auto nextStatus = startQpc;
++        try {
++        while (Enabled() && !InterlockedCompareExchange(&stopRequested, 0, 0) && Now() < deadline)
++        {
++            SampleThreads(threads, prior);
++            if (Now() >= nextMemory) { SampleMemory(memory); nextMemory = Now() + frequency; }
++            Drain(frames);
++            std::fflush(frames); std::fflush(threads); std::fflush(memory);
++            if (std::ferror(frames) || std::ferror(threads) || std::ferror(memory)) { std::fprintf(meta, "Output write error.\n"); break; }
++            if (Now() >= nextStatus)
++            {
++                std::fprintf(meta, "t_ms=%.3f dropped=%ld\n", At(Now()), InterlockedCompareExchange(&dropped, 0, 0));
++                std::fflush(meta);
++                nextStatus = Now() + frequency * 5;
++            }
++            Sleep(DWORD(sampleMs));
++        }
++        } catch (...) { std::fprintf(meta, "Sampler exception; diagnostics stopped.\n"); }
++        InterlockedExchange(&enabled, 0);
++        Drain(frames);
++        std::fprintf(meta, "DurationMs=%.3f\nDroppedEvents=%ld\nFinished=1\n", At(Now()), InterlockedCompareExchange(&dropped, 0, 0));
++        std::fclose(frames); std::fclose(threads); std::fclose(memory); std::fclose(meta);
++        return 0;
++    }
++    inline void Start()
++    {
++        if (started) return;
++        started = true;
++        CIniReader ini("");
++        if (!ini.ReadInteger("RAGEIVProfiler", "Enable", 0)) return;
++        auto bound = [](int n, int lo, int hi) { return n < lo ? lo : n > hi ? hi : n; };
++        sampleMs = bound(ini.ReadInteger("RAGEIVProfiler", "SampleMs", 500), 250, 2000);
++        durationMinutes = bound(ini.ReadInteger("RAGEIVProfiler", "DurationMinutes", 15), 1, 30);
++        hitchMs = bound(ini.ReadInteger("RAGEIVProfiler", "HitchMs", 25), 10, 500);
++        HMODULE self = nullptr;
++        if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
++            reinterpret_cast<LPCWSTR>(&Start), &self)) return;
++        wchar_t path[MAX_PATH]{};
++        const DWORD len = GetModuleFileNameW(self, path, MAX_PATH);
++        if (!len || len >= MAX_PATH) return;
++        std::wstring root(path, len);
++        auto slash = root.find_last_of(L"\\/");
++        if (slash == std::wstring::npos) return;
++        root.resize(slash); root += L"\\RAGEIV-profiler";
++        if (!CreateDirectoryW(root.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) return;
++        SYSTEMTIME t{}; GetLocalTime(&t);
++        wchar_t suffix[80]{};
++        swprintf_s(suffix, L"\\%04u%02u%02u-%02u%02u%02u-%lu", unsigned(t.wYear), unsigned(t.wMonth), unsigned(t.wDay),
++            unsigned(t.wHour), unsigned(t.wMinute), unsigned(t.wSecond), static_cast<unsigned long>(GetCurrentProcessId()));
++        root += suffix;
++        if (root.size() >= MAX_PATH || !CreateDirectoryW(root.c_str(), nullptr)) return;
++        if (wcscpy_s(directory, root.c_str()) != 0) return;
++        // Profiler uses a process-lifetime worker; pin the ASI only when diagnostics are enabled.
++        // Never join a worker from DllMain / the loader lock.
++        HMODULE pinned = nullptr;
++        if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
++            reinterpret_cast<LPCWSTR>(&Start), &pinned)) return;
++        HANDLE worker = reinterpret_cast<HANDLE>(_beginthreadex(nullptr, 0, Worker, nullptr, 0, nullptr));
++        if (worker) CloseHandle(worker);
++    }
++}
