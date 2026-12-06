@@ -14749,8 +14749,6 @@
      {
          auto prefID = GetPrefIDByName(name);
          if (prefID) return Set(*prefID, value);
-diff --git a/source/dllmain.cpp b/source/dllmain.cpp
-index 150faeb..658f7e3 100644
 --- a/source/dllmain.cpp
 +++ b/source/dllmain.cpp
 @@ -1,4 +1,6 @@
@@ -14760,7 +14758,7 @@ index 150faeb..658f7e3 100644
  
  import common;
  import comvars;
-@@ -10,6 +12,11 @@ std::vector<std::future<void>> initializationFutures;
+@@ -10,6 +12,11 @@
  injector::hook_back<void(*)()> hbCGameProcess;
  void CGameProcessHook()
  {
@@ -14772,7 +14770,7 @@ index 150faeb..658f7e3 100644
      if (CTimer::ms_bUserPause && CTimer::ms_bScriptPause)
      {
          if (!*CTimer::ms_bUserPause && !*CTimer::ms_bScriptPause)
-@@ -23,6 +30,13 @@ void CGameProcessHook()
+@@ -23,6 +30,13 @@
              });
  
              FusionFix::onGameProcessEvent().executeAll();
@@ -14786,7 +14784,7 @@ index 150faeb..658f7e3 100644
          }
  
          static bool oldMenuState = false;
-@@ -39,7 +53,8 @@ void CGameProcessHook()
+@@ -39,7 +53,8 @@
              FusionFix::onMenuDrawingEvent().executeAll();
      }
  
@@ -14796,23 +14794,27 @@ index 150faeb..658f7e3 100644
  }
  
  void Init()
-@@ -72,6 +87,7 @@ void Init()
+@@ -72,7 +87,9 @@
              void operator()(injector::reg_pack& regs)
              {
                  *(LPDIRECT3DDEVICE9*)&regs.eax = *Direct3DDevice;
-+                rageprofiler::RenderTick();
++                const auto profileRender = rageprofiler::BeginRender();
                  FusionFix::onEndScene().executeAll();
++                rageprofiler::EndRender(profileRender);
              }
          }; injector::MakeInline<AuxEndSceneHook>(pattern.get_first(0));
-@@ -104,6 +120,7 @@ void Init()
+     }
+@@ -104,7 +121,9 @@
              void operator()(injector::reg_pack& regs)
              {
                  *(LPDIRECT3DDEVICE9*)&regs.eax = *Direct3DDevice;
-+                rageprofiler::RenderTick();
++                const auto profileRender = rageprofiler::BeginRender();
                  FusionFix::onEndScene().executeAll();
++                rageprofiler::EndRender(profileRender);
              }
          }; injector::MakeInline<AuxEndSceneHook>(pattern.get_first(0));
-@@ -130,6 +147,7 @@ void Init()
+     }
+@@ -130,6 +149,7 @@
      initializationFutures = FusionFix::onInitEventAsync().executeAllAsync();
  
      FusionFix::onInitEvent().executeAll();
@@ -14820,7 +14822,7 @@ index 150faeb..658f7e3 100644
  }
  
  extern "C"
-@@ -152,6 +170,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID lpReserved)
+@@ -152,6 +172,7 @@
      }
      if (reason == DLL_PROCESS_DETACH)
      {
@@ -14916,14 +14918,11 @@ index 0000000..c4ef346
 +        finish("applied_verified");
 +    }
 +}
-diff --git a/source/rageprofiler.h b/source/rageprofiler.h
-new file mode 100644
-index 0000000..cf03d0a
 --- /dev/null
 +++ b/source/rageprofiler.h
-@@ -0,0 +1,260 @@
+@@ -0,0 +1,347 @@
 +#pragma once
-+// RAGE IV v0.2 diagnostic-only sampler. No affinity, priority or engine patches.
++// RAGE IV v0.4 diagnostic-only sampler. No new affinity, priority or engine patches.
 +#include <Windows.h>
 +#include <TlHelp32.h>
 +#include <Psapi.h>
@@ -14933,6 +14932,7 @@ index 0000000..cf03d0a
 +#include <string>
 +#include <cwchar>
 +#include <process.h>
++#include "ragegpu.h"
 +#pragma comment(lib, "psapi.lib")
 +
 +namespace rageprofiler
@@ -14947,6 +14947,8 @@ index 0000000..cf03d0a
 +    inline volatile LONG enabled = 0, stopRequested = 0, gameplay = 0, dropped = 0;
 +    inline LONGLONG startQpc = 0, frequency = 1;
 +    inline int sampleMs = 500, durationMinutes = 15, hitchMs = 25;
++    inline int gpuSampleMs = 1000;
++    inline bool gpuEnabled = true, nvmlEnabled = false;
 +    inline wchar_t directory[MAX_PATH]{};
 +    inline bool started = false;
 +
@@ -14986,9 +14988,15 @@ index 0000000..cf03d0a
 +    {
 +        if (stamp) Record(0, stamp, Now() - stamp, active ? 1 : 0);
 +    }
-+    inline void RenderTick()
++    struct RenderStamp { LONGLONG stamp; int active; };
++    inline RenderStamp BeginRender()
 +    {
-+        if (Enabled()) Record(1, Now(), 0, int(InterlockedCompareExchange(&gameplay, 0, 0)));
++        if (!Enabled()) return {0, 0};
++        return {Now(), int(InterlockedCompareExchange(&gameplay, 0, 0))};
++    }
++    inline void EndRender(RenderStamp r)
++    {
++        if (r.stamp) Record(1, r.stamp, Now() - r.stamp, r.active);
 +    }
 +    inline FILE* Open(const wchar_t* name)
 +    {
@@ -15078,7 +15086,26 @@ index 0000000..cf03d0a
 +            int(ioOk != FALSE), static_cast<unsigned long long>(io.ReadTransferCount),
 +            static_cast<unsigned long long>(io.WriteTransferCount), static_cast<unsigned long long>(io.ReadOperationCount));
 +    }
-+    inline void Drain(FILE* f)
++    struct TimingStats
++    {
++        unsigned long long count = 0, over16 = 0, hitches = 0;
++        double gap = 0, work = 0, maxGap = 0, maxWork = 0;
++        void Add(double g, double w)
++        {
++            ++count; gap += g; work += w;
++            if (g > maxGap) maxGap = g;
++            if (w > maxWork) maxWork = w;
++            if (g > 1000.0 / 60.0) ++over16;
++            if (g >= hitchMs) ++hitches;
++        }
++        void Write(FILE* f, double t, const char* event) const
++        {
++            if (!count) return;
++            std::fprintf(f, "%.3f,%s,%llu,%.4f,%.4f,%.4f,%.4f,%llu,%llu\n", t, event,
++                count, gap / count, maxGap, work / count, maxWork, over16, hitches);
++        }
++    };
++    inline void Drain(FILE* f, TimingStats* stats)
 +    {
 +        Event batch[Capacity]; unsigned n = 0;
 +        AcquireSRWLockExclusive(&queueLock);
@@ -15087,6 +15114,8 @@ index 0000000..cf03d0a
 +        for (unsigned i = 0; i < n; ++i)
 +        {
 +            const auto& e = batch[i];
++            if (e.active && e.previousActive && e.gap > 0)
++                stats[e.kind].Add(Ms(e.gap), Ms(e.work));
 +            std::fprintf(f, "%.3f,%s,%lu,%d,%d,%.3f,%.3f,%d\n", At(e.stamp), e.kind ? "endscene" : "game_tick",
 +                static_cast<unsigned long>(e.tid), e.active, e.previousActive, Ms(e.gap), Ms(e.work),
 +                int(Ms(e.gap) >= hitchMs));
@@ -15110,29 +15139,80 @@ index 0000000..cf03d0a
 +        if (!QueryPerformanceFrequency(&freq) || freq.QuadPart <= 0)
 +        { std::fclose(meta); std::fclose(frames); std::fclose(threads); std::fclose(memory); return 2; }
 +        frequency = freq.QuadPart; startQpc = Now();
-+        std::fprintf(meta, "RAGE IV 0.2 diagnostics\nPID=%lu\nSamplerTID=%lu\nQPCFrequency=%lld\nSampleMs=%d\nDurationMinutes=%d\nHitchMs=%d\n",
++        std::fprintf(meta, "RAGE IV 0.4 diagnostics\nPID=%lu\nSamplerTID=%lu\nQPCFrequency=%lld\nSampleMs=%d\nDurationMinutes=%d\nHitchMs=%d\n",
 +            static_cast<unsigned long>(GetCurrentProcessId()), static_cast<unsigned long>(GetCurrentThreadId()), frequency, sampleMs, durationMinutes, hitchMs);
-+        std::fprintf(meta, "No scheduling or memory-budget patches. EndScene and game ticks are proxies, not displayed frames.\n");
++        std::fprintf(meta, "Profiler does not change scheduling or memory budgets. EndScene and game ticks are proxies, not displayed frames. work for endscene measures FusionFix callback only; game_tick work measures elapsed hook + engine tick, not exclusive CPU time.\n");
 +        std::fprintf(frames, "t_ms,event,tid,gameplay,previous_gameplay,interval_ms,hook_work_ms,hitch\n");
 +        std::fprintf(threads, "t_ms,tid,window_ms,cpu_ms,cpu_pct_one_core,priority,affinity_valid,group,affinity_hex,name\n");
 +        std::fprintf(memory, "t_ms,process_memory_valid,private_bytes,working_set_bytes,page_faults,free_va_bytes,largest_free_bytes,committed_va_bytes,scan_end,regions,system_memory_valid,system_available_bytes,io_valid,read_bytes,write_bytes,read_operations\n");
 +        std::fflush(meta); std::fflush(frames); std::fflush(threads); std::fflush(memory);
 +        if (!InterlockedCompareExchange(&stopRequested, 0, 0)) InterlockedExchange(&enabled, 1);
 +        std::map<DWORD, ThreadSample> prior;
++        TimingStats stats[2]{};
++        FILE* summary = nullptr;
++        FILE* gpuFile = nullptr;
++        FILE* nvmlFile = nullptr;
++        ragegpu::PdhSampler pdh;
++        ragegpu::NvidiaSampler nvidia;
++        bool gpuAttempted = false, pdhReady = false, nvmlReady = false;
++        auto nextGpu = startQpc;
++        std::fprintf(meta, "GPUCounters=%d\nNvidiaTelemetry=%d\nGPUSampleMs=%d\n", int(gpuEnabled), int(nvmlEnabled), gpuSampleMs);
 +        auto nextMemory = startQpc;
 +        const auto deadline = startQpc + frequency * durationMinutes * 60LL;
 +        auto nextStatus = startQpc;
 +        try {
++        summary = Open(L"summary.csv");
++        if (summary) std::fprintf(summary, "t_ms,event,active_intervals,mean_interval_ms,max_interval_ms,mean_hook_work_ms,max_hook_work_ms,above_16_667ms,hitches\n");
 +        while (Enabled() && !InterlockedCompareExchange(&stopRequested, 0, 0) && Now() < deadline)
 +        {
 +            SampleThreads(threads, prior);
 +            if (Now() >= nextMemory) { SampleMemory(memory); nextMemory = Now() + frequency; }
-+            Drain(frames);
++            const int active = int(InterlockedCompareExchange(&gameplay, 0, 0));
++            // Driver libraries and GPU queries are deferred until gameplay.
++            if (active && !gpuAttempted)
++            {
++                gpuAttempted = true;
++                if (gpuEnabled)
++                {
++                    gpuFile = Open(L"gpu.csv");
++                    if (gpuFile)
++                    {
++                        std::fprintf(gpuFile, "t_ms,gameplay,collect_status_hex,engine_status_hex,memory_status_hex,game_engine_instances,system_engine_instances,game_memory_instances,game_busiest_engine_pct,system_busiest_engine_pct,game_busiest_3d_pct,system_busiest_3d_pct,game_dedicated_bytes\n");
++                        pdhReady = pdh.Start(meta);
++                        std::fflush(gpuFile);
++                    }
++                }
++                if (nvmlEnabled)
++                {
++                    nvmlFile = Open(L"nvidia.csv");
++                    if (nvmlFile)
++                    {
++                        std::fprintf(nvmlFile, "t_ms,gameplay,device_index,gpu_pct,memory_controller_pct,vram_used_bytes,vram_total_bytes,graphics_clock_mhz,memory_clock_mhz,power_w\n");
++                        nvmlReady = nvidia.Start(meta);
++                        std::fflush(nvmlFile);
++                    }
++                }
++                std::fprintf(meta, "PDH_ready=%d\nNVML_ready=%d\n", int(pdhReady), int(nvmlReady));
++                std::fflush(meta);
++                nextGpu = Now() + frequency * gpuSampleMs / 1000;
++            }
++            if ((pdhReady || nvmlReady) && Now() >= nextGpu)
++            {
++                const auto beginGpu = Now();
++                if (pdhReady) { pdh.Sample(gpuFile, At(beginGpu), active); std::fflush(gpuFile); }
++                if (nvmlReady) { nvidia.Sample(nvmlFile, At(Now()), active); std::fflush(nvmlFile); }
++                const auto endGpu = Now();
++                if (Ms(endGpu - beginGpu) > 50.0)
++                    std::fprintf(meta, "GPU_sample_slow_ms=%.3f at %.3f\n", Ms(endGpu - beginGpu), At(endGpu));
++                nextGpu = endGpu + frequency * gpuSampleMs / 1000;
++            }
++            Drain(frames, stats);
 +            std::fflush(frames); std::fflush(threads); std::fflush(memory);
 +            if (std::ferror(frames) || std::ferror(threads) || std::ferror(memory)) { std::fprintf(meta, "Output write error.\n"); break; }
 +            if (Now() >= nextStatus)
 +            {
 +                std::fprintf(meta, "t_ms=%.3f dropped=%ld\n", At(Now()), InterlockedCompareExchange(&dropped, 0, 0));
++                if (summary) { stats[0].Write(summary, At(Now()), "game_tick"); stats[1].Write(summary, At(Now()), "endscene"); std::fflush(summary); }
 +                std::fflush(meta);
 +                nextStatus = Now() + frequency * 5;
 +            }
@@ -15140,7 +15220,10 @@ index 0000000..cf03d0a
 +        }
 +        } catch (...) { std::fprintf(meta, "Sampler exception; diagnostics stopped.\n"); }
 +        InterlockedExchange(&enabled, 0);
-+        Drain(frames);
++        Drain(frames, stats);
++        if (summary) { stats[0].Write(summary, At(Now()), "game_tick"); stats[1].Write(summary, At(Now()), "endscene"); std::fclose(summary); }
++        if (gpuFile) std::fclose(gpuFile);
++        if (nvmlFile) std::fclose(nvmlFile);
 +        std::fprintf(meta, "DurationMs=%.3f\nDroppedEvents=%ld\nFinished=1\n", At(Now()), InterlockedCompareExchange(&dropped, 0, 0));
 +        std::fclose(frames); std::fclose(threads); std::fclose(memory); std::fclose(meta);
 +        return 0;
@@ -15155,6 +15238,9 @@ index 0000000..cf03d0a
 +        sampleMs = bound(ini.ReadInteger("RAGEIVProfiler", "SampleMs", 500), 250, 2000);
 +        durationMinutes = bound(ini.ReadInteger("RAGEIVProfiler", "DurationMinutes", 15), 1, 30);
 +        hitchMs = bound(ini.ReadInteger("RAGEIVProfiler", "HitchMs", 25), 10, 500);
++        gpuEnabled = ini.ReadInteger("RAGEIVProfiler", "GPUCounters", 1) == 1;
++        nvmlEnabled = ini.ReadInteger("RAGEIVProfiler", "NvidiaTelemetry", 0) == 1;
++        gpuSampleMs = bound(ini.ReadInteger("RAGEIVProfiler", "GPUSampleMs", 1000), 500, 5000);
 +        HMODULE self = nullptr;
 +        if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
 +            reinterpret_cast<LPCWSTR>(&Start), &self)) return;
@@ -15181,4 +15267,229 @@ index 0000000..cf03d0a
 +        HANDLE worker = reinterpret_cast<HANDLE>(_beginthreadex(nullptr, 0, Worker, nullptr, 0, nullptr));
 +        if (worker) CloseHandle(worker);
 +    }
++}
+--- /dev/null
++++ b/source/ragegpu.h
+@@ -0,0 +1,222 @@
++#pragma once
++// RAGE IV v0.4: optional telemetry, on the existing sampler thread only.
++// No new static DLL imports; no rendering, scheduling or driver-setting changes.
++#include <Windows.h>
++#include <pdh.h>
++#include <pdhmsg.h>
++#include <cstdio>
++#include <cwchar>
++#include <map>
++#include <string>
++#include <vector>
++#include <cmath>
++
++namespace ragegpu
++{
++    template<class T> T Resolve(HMODULE m, const char* name)
++    { return m ? reinterpret_cast<T>(GetProcAddress(m, name)) : nullptr; }
++
++    class PdhSampler
++    {
++        HMODULE module = nullptr;
++        PDH_HQUERY query = nullptr;
++        PDH_HCOUNTER engine = nullptr, memory = nullptr;
++        decltype(&PdhOpenQueryW) open = nullptr;
++        decltype(&PdhAddCounterW) add = nullptr;
++        decltype(&PdhAddEnglishCounterW) addEnglish = nullptr;
++        decltype(&PdhGetCounterInfoW) info = nullptr;
++        decltype(&PdhRemoveCounter) remove = nullptr;
++        decltype(&PdhCollectQueryData) collect = nullptr;
++        decltype(&PdhGetFormattedCounterArrayW) array = nullptr;
++        decltype(&PdhCloseQuery) close = nullptr;
++        std::wstring prefix;
++        std::vector<unsigned char> buffer;
++
++        PDH_STATUS AddWildcard(const wchar_t* path, PDH_HCOUNTER* out)
++        {
++            // PdhAddCounter supports wildcard instances and formatted arrays.
++            // First try the native English name, then resolve a localized path.
++            auto s = add(query, path, 0, out);
++            if (s == ERROR_SUCCESS) return s;
++            if (!addEnglish || !info || !remove) return s;
++            PDH_HCOUNTER translated = nullptr;
++            s = addEnglish(query, path, 0, &translated);
++            if (s != ERROR_SUCCESS) return s;
++            DWORD bytes = 0;
++            s = info(translated, FALSE, &bytes, nullptr);
++            std::wstring localized;
++            if (s == PDH_MORE_DATA && bytes && bytes <= 1024 * 1024)
++            {
++                std::vector<unsigned char> data(bytes);
++                auto p = reinterpret_cast<PDH_COUNTER_INFO_W*>(data.data());
++                s = info(translated, FALSE, &bytes, p);
++                if (s == ERROR_SUCCESS && p->szFullPath) localized = p->szFullPath;
++            }
++            remove(translated);
++            if (localized.empty()) return s == ERROR_SUCCESS ? PDH_INVALID_ARGUMENT : s;
++            return add(query, localized.c_str(), 0, out);
++        }
++
++        template<class F> PDH_STATUS Read(PDH_HCOUNTER counter, F&& consume)
++        {
++            if (!counter) return PDH_INVALID_HANDLE;
++            DWORD bytes = 0, count = 0;
++            auto s = array(counter, PDH_FMT_DOUBLE, &bytes, &count, nullptr);
++            if (s == ERROR_SUCCESS && count == 0) return PDH_NO_DATA;
++            for (int attempt = 0; attempt < 3 && s == PDH_MORE_DATA; ++attempt)
++            {
++                if (!bytes || bytes > 8 * 1024 * 1024) return PDH_INVALID_ARGUMENT;
++                buffer.resize(bytes);
++                auto p = reinterpret_cast<PDH_FMT_COUNTERVALUE_ITEM_W*>(buffer.data());
++                s = array(counter, PDH_FMT_DOUBLE, &bytes, &count, p);
++                if (s != ERROR_SUCCESS) continue;
++                if (count > buffer.size() / sizeof(*p)) return PDH_INVALID_ARGUMENT;
++                for (DWORD i = 0; i < count; ++i)
++                {
++                    const auto& v = p[i].FmtValue;
++                    if (!p[i].szName || (v.CStatus != PDH_CSTATUS_VALID_DATA && v.CStatus != PDH_CSTATUS_NEW_DATA)
++                        || !std::isfinite(v.doubleValue) || v.doubleValue < 0) continue;
++                    consume(std::wstring(p[i].szName), v.doubleValue);
++                }
++                return s;
++            }
++            return s;
++        }
++    public:
++        PdhSampler() = default;
++        PdhSampler(const PdhSampler&) = delete;
++        PdhSampler& operator=(const PdhSampler&) = delete;
++        ~PdhSampler() { if (query && close) close(query); if (module) FreeLibrary(module); }
++        bool Start(FILE* log)
++        {
++            prefix = L"pid_" + std::to_wstring(GetCurrentProcessId()) + L"_";
++            module = LoadLibraryExW(L"pdh.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
++            if (!module) { std::fprintf(log, "PDH_load_error=%lu\n", GetLastError()); return false; }
++            open = Resolve<decltype(open)>(module, "PdhOpenQueryW");
++            add = Resolve<decltype(add)>(module, "PdhAddCounterW");
++            addEnglish = Resolve<decltype(addEnglish)>(module, "PdhAddEnglishCounterW");
++            info = Resolve<decltype(info)>(module, "PdhGetCounterInfoW");
++            remove = Resolve<decltype(remove)>(module, "PdhRemoveCounter");
++            collect = Resolve<decltype(collect)>(module, "PdhCollectQueryData");
++            array = Resolve<decltype(array)>(module, "PdhGetFormattedCounterArrayW");
++            close = Resolve<decltype(close)>(module, "PdhCloseQuery");
++            if (!open || !add || !collect || !array || !close) { std::fprintf(log, "PDH_missing_exports\n"); return false; }
++            auto s = open(nullptr, 0, &query);
++            if (s != ERROR_SUCCESS) { std::fprintf(log, "PDH_open_status=%08lX\n", static_cast<unsigned long>(s)); return false; }
++            auto es = AddWildcard(L"\\GPU Engine(*)\\Utilization Percentage", &engine);
++            auto ms = AddWildcard(L"\\GPU Process Memory(*)\\Dedicated Usage", &memory);
++            if (es != ERROR_SUCCESS) engine = nullptr;
++            if (ms != ERROR_SUCCESS) memory = nullptr;
++            std::fprintf(log, "PDH_engine_status=%08lX\nPDH_memory_status=%08lX\n",
++                static_cast<unsigned long>(es), static_cast<unsigned long>(ms));
++            if (!engine && !memory) return false;
++            s = collect(query); // rate counters require a second observation
++            std::fprintf(log, "PDH_initial_collect_status=%08lX\n", static_cast<unsigned long>(s));
++            return true;
++        }
++        void Sample(FILE* f, double t, int active)
++        {
++            const auto cs = collect(query);
++            double gameMax = -1, systemMax = -1, game3d = -1, system3d = -1, dedicated = -1;
++            unsigned gameCount = 0, systemCount = 0, memCount = 0;
++            std::map<std::wstring, double> systemEngines;
++            PDH_STATUS es = PDH_NO_DATA, ms = PDH_NO_DATA;
++            if (cs == ERROR_SUCCESS)
++            {
++                es = Read(engine, [&](const std::wstring& n, double v) {
++                    // Instances are pid_<PID>_luid_..._phys_..._eng_..._engtype_...
++                    // Aggregate by engine identity, NOT by adding unlike engines.
++                    const auto sep = n.find(L"_luid_");
++                    if (sep == std::wstring::npos || n.find(L"pid_") != 0) return;
++                    systemEngines[n.substr(sep)] += v; ++systemCount;
++                    if (n.compare(0, prefix.size(), prefix) == 0)
++                    {
++                        if (v > gameMax) gameMax = v;
++                        if (n.find(L"_engtype_3D") != std::wstring::npos && v > game3d) game3d = v;
++                        ++gameCount;
++                    }
++                });
++                for (const auto& e : systemEngines)
++                {
++                    if (e.second > systemMax) systemMax = e.second;
++                    if (e.first.find(L"_engtype_3D") != std::wstring::npos && e.second > system3d) system3d = e.second;
++                }
++                ms = Read(memory, [&](const std::wstring& n, double v) {
++                    if (n.compare(0, prefix.size(), prefix) == 0)
++                    { if (memCount++ == 0) dedicated = 0; dedicated += v; }
++                });
++            }
++            // -1 means unavailable, not idle. Values are sampled busiest-engine
++            // proxies across adapters, not a per-frame GPU busy measurement.
++            std::fprintf(f, "%.3f,%d,%08lX,%08lX,%08lX,%u,%u,%u,%.3f,%.3f,%.3f,%.3f,%.0f\n", t, active,
++                static_cast<unsigned long>(cs), static_cast<unsigned long>(es), static_cast<unsigned long>(ms),
++                gameCount, systemCount, memCount, gameMax, systemMax, game3d, system3d, dedicated);
++        }
++    };
++
++    // NVML is optional (off by default). It may not be available in a 32-bit
++    // process. Only use the trusted Windows system directory, never the game dir.
++    // NVML v1 structs and cdecl entry points per NVIDIA's public C API.
++    class NvidiaSampler
++    {
++        using Device = void*;
++        struct Util { unsigned gpu, memory; };
++        struct Memory { unsigned long long total, free, used; };
++        using Init = int (__cdecl*)();
++        using Count = int (__cdecl*)(unsigned*);
++        using Handle = int (__cdecl*)(unsigned, Device*);
++        using Name = int (__cdecl*)(Device, char*, unsigned);
++        using UtilFn = int (__cdecl*)(Device, Util*);
++        using MemFn = int (__cdecl*)(Device, Memory*);
++        using Clock = int (__cdecl*)(Device, unsigned, unsigned*);
++        using UInt = int (__cdecl*)(Device, unsigned*);
++        HMODULE module = nullptr;
++        Init shutdown = nullptr;
++        bool initialized = false;
++        Handle handle = nullptr; Name name = nullptr; UtilFn utilization = nullptr; MemFn memory = nullptr;
++        Clock clock = nullptr; UInt power = nullptr;
++        std::vector<Device> devices;
++    public:
++        NvidiaSampler() = default;
++        NvidiaSampler(const NvidiaSampler&) = delete;
++        NvidiaSampler& operator=(const NvidiaSampler&) = delete;
++        ~NvidiaSampler() { if (initialized && shutdown) shutdown(); if (module) FreeLibrary(module); }
++        bool Start(FILE* log)
++        {
++            module = LoadLibraryExW(L"nvml.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
++            if (!module) { std::fprintf(log, "NVML_load_error=%lu (32-bit library may be unavailable)\n", GetLastError()); return false; }
++            auto init = Resolve<Init>(module, "nvmlInit_v2"); shutdown = Resolve<Init>(module, "nvmlShutdown");
++            auto count = Resolve<Count>(module, "nvmlDeviceGetCount_v2"); handle = Resolve<Handle>(module, "nvmlDeviceGetHandleByIndex_v2");
++            name = Resolve<Name>(module, "nvmlDeviceGetName"); utilization = Resolve<UtilFn>(module, "nvmlDeviceGetUtilizationRates");
++            memory = Resolve<MemFn>(module, "nvmlDeviceGetMemoryInfo"); clock = Resolve<Clock>(module, "nvmlDeviceGetClockInfo");
++            power = Resolve<UInt>(module, "nvmlDeviceGetPowerUsage");
++            if (!init || !shutdown || !count || !handle) { std::fprintf(log, "NVML_missing_exports\n"); return false; }
++            const int s = init(); std::fprintf(log, "NVML_init_status=%d\n", s); if (s) return false;
++            initialized = true;
++            unsigned n = 0; if (count(&n) || n > 32) return false;
++            for (unsigned i = 0; i < n; ++i)
++            {
++                Device d = nullptr; if (handle(i, &d) || !d) continue;
++                char model[128]{}; if (name) name(d, model, sizeof(model)); model[sizeof(model)-1] = 0;
++                std::fprintf(log, "NVML_device_%u=%s\n", unsigned(devices.size()), model); devices.push_back(d);
++            }
++            return !devices.empty();
++        }
++        void Sample(FILE* f, double t, int active)
++        {
++            for (unsigned i = 0; i < devices.size(); ++i)
++            {
++                auto d = devices[i]; Util u{}; Memory m{}; unsigned gr = 0, mem = 0, mw = 0;
++                const bool uOk = utilization && utilization(d, &u) == 0;
++                const bool mOk = memory && memory(d, &m) == 0;
++                const bool gOk = clock && clock(d, 0, &gr) == 0; // NVML_CLOCK_GRAPHICS
++                const bool cOk = clock && clock(d, 2, &mem) == 0; // NVML_CLOCK_MEM
++                const bool pOk = power && power(d, &mw) == 0;
++                std::fprintf(f, "%.3f,%d,%u,%d,%d,%.0f,%.0f,%d,%d,%.3f\n", t, active, i,
++                    uOk ? int(u.gpu) : -1, uOk ? int(u.memory) : -1,
++                    mOk ? double(m.used) : -1., mOk ? double(m.total) : -1.,
++                    gOk ? int(gr) : -1, cOk ? int(mem) : -1, pOk ? double(mw) / 1000. : -1.);
++            }
++        }
++    };
 +}
