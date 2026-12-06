@@ -1,0 +1,66 @@
+name: Build RAGE IV v0.1 candidate
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 45
+    steps:
+      - name: Checkout build kit
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Checkout exact FusionFix base
+        uses: actions/checkout@v7
+        with:
+          repository: ThirteenAG/GTAIV.EFLC.FusionFix
+          ref: cad0970e2c82712d86c849974b62d078331ddd88
+          path: upstream
+          submodules: recursive
+          persist-credentials: false
+      - name: Add MSBuild to PATH
+        uses: microsoft/setup-msbuild@v2
+      - name: Validate and apply patch
+        working-directory: upstream
+        shell: pwsh
+        run: |
+          git apply --check ../port.patch
+          if ($LASTEXITCODE -ne 0) { throw 'Patch validation failed' }
+          git apply ../port.patch
+          if ($LASTEXITCODE -ne 0) { throw 'Patch application failed' }
+      - name: Generate solution
+        working-directory: upstream
+        shell: pwsh
+        run: |
+          .\premake5.exe vs2026 --with-version=5.1.2.1
+          if ($LASTEXITCODE -ne 0) { throw 'Premake failed' }
+      - name: Compile Win32 release
+        working-directory: upstream
+        shell: pwsh
+        run: |
+          msbuild -m build/GTAIV.EFLC.FusionFix.slnx /property:Configuration=Release /property:Platform=Win32 /fl '/flp:LogFile=../msbuild.log;Verbosity=normal'
+          if ($LASTEXITCODE -ne 0) { throw 'MSBuild failed' }
+      - name: Collect candidate and hash
+        shell: pwsh
+        run: |
+          $asi = 'upstream/bin/GTAIV.EFLC.FusionFix.asi'
+          if (!(Test-Path $asi -PathType Leaf)) { throw 'Expected ASI was not found' }
+          New-Item -ItemType Directory -Path candidate -Force | Out-Null
+          Copy-Item $asi candidate/
+          Get-FileHash $asi -Algorithm SHA256 | Format-List | Out-File candidate/SHA256.txt
+          Copy-Item msbuild.log candidate/
+      - name: Upload candidate for review
+        uses: actions/upload-artifact@v7
+        with:
+          name: RAGE-IV-v0.1-ASI-review
+          path: candidate/
+          if-no-files-found: error
+      - name: Upload compiler log
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: compiler-log
+          path: msbuild.log
+          if-no-files-found: ignore
