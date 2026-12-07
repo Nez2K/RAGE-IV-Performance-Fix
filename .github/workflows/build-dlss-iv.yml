@@ -171,8 +171,16 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           try {
-            & .\tools\fetch-xess.ps1 *>&1 | Tee-Object -FilePath ../sdk-fetch.log -Append
-            if ($LASTEXITCODE -ne 0) { throw 'Intel SDK fetch or hash check failed' }
+            # The successful download path returns normally without an explicit exit 0.
+            # A child PowerShell process gives us a fresh, reliable process exit code.
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\fetch-xess.ps1 2>&1 | Tee-Object -FilePath ../sdk-fetch.log -Append
+            $fetchCode = $LASTEXITCODE
+            if ($fetchCode -ne 0) { throw "Intel SDK fetch failed (exit $fetchCode)" }
+            # Independently verify every installed header and license using upstream hashes.
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\fetch-xess.ps1 -Check 2>&1 | Tee-Object -FilePath ../sdk-fetch.log -Append
+            $checkCode = $LASTEXITCODE
+            if ($checkCode -ne 0) { throw "Intel SDK on-disk hash check failed (exit $checkCode)" }
+            'Intel SDK fetch and on-disk verification passed.' | Tee-Object -FilePath ../sdk-fetch.log -Append
             & powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build-host.ps1 -Release 2>&1 | Tee-Object ../helper-build.log
             if ($LASTEXITCODE -ne 0) { throw 'Helper build failed' }
             if (!(Test-Path host/dlssiv-helper.exe)) { throw 'Helper binary missing' }
