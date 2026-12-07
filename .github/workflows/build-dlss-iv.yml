@@ -24,7 +24,7 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Check and build x86 client
+      - name: Check x86 client source
         working-directory: upstream
         shell: powershell
         run: |
@@ -36,13 +36,40 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Configuration checks failed' }
           python tools/check-dt.py
           if ($LASTEXITCODE -ne 0) { throw 'Device-thread checks failed' }
-          & .\build.ps1 -Release *>&1 | Tee-Object ../client-build.log
+      - name: Regenerate shader headers with upstream FXC script
+        working-directory: upstream
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          try {
+            & .\tools\compile-shaders.ps1 *>&1 | Tee-Object ../shader-build.log
+            if (-not $?) { throw 'Shader regeneration failed' }
+            git diff --stat -- source/shaders | Tee-Object ../shader-changes.txt
+            if ($LASTEXITCODE -ne 0) { throw 'Shader diff failed' }
+            git diff -- source/shaders | Out-File ../shader-changes.patch -Encoding utf8
+            if ($LASTEXITCODE -ne 0) { throw 'Shader diff failed' }
+          } catch {
+            $_ | Out-String | Out-File ../shader-build.log -Append
+            throw
+          }
+      - name: Build x86 client
+        working-directory: upstream
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          try {
+            & .\build.ps1 -Release *>&1 | Tee-Object ../client-build.log
+            if (-not $?) { throw 'Client build failed' }
+          } catch {
+            $_ | Out-String | Out-File ../client-build.log -Append
+            throw
+          }
           if (!(Test-Path DLSS-IV.asi)) { throw 'Client binary missing' }
       - name: Collect client
         shell: powershell
         run: |
           New-Item -ItemType Directory -Path candidate -Force | Out-Null
-          Copy-Item upstream/DLSS-IV.asi,upstream/DLSS-IV.map,upstream/LICENSE,upstream/NOTICE,upstream/DLSS-IV.cfg,source-commit.txt,client-build.log candidate/
+          Copy-Item upstream/DLSS-IV.asi,upstream/DLSS-IV.map,upstream/LICENSE,upstream/NOTICE,upstream/DLSS-IV.cfg,source-commit.txt,client-build.log,shader-build.log,shader-changes.txt,shader-changes.patch candidate/
           Get-FileHash candidate/DLSS-IV.asi -Algorithm SHA256 | Format-List | Out-File candidate/SHA256.txt
       - name: Upload client review artifact
         uses: actions/upload-artifact@v7
@@ -83,6 +110,9 @@ jobs:
           name: DLSS-IV-build-logs
           path: |
             client-build.log
+            shader-build.log
+            shader-changes.txt
+            shader-changes.patch
             helper-build.log
             source-commit.txt
           if-no-files-found: ignore
