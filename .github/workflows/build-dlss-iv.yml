@@ -1,0 +1,88 @@
+name: Build DLSS-IV 1.1 companion
+on:
+  workflow_dispatch:
+    inputs:
+      build_helper:
+        description: 'Also build the x64 upscaling helper (requires NVIDIA and Intel SDK downloads)'
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 45
+    steps:
+      - name: Checkout exact DLSS-IV source
+        uses: actions/checkout@v7
+        with:
+          repository: ChunkLeChuck/DLSSIV
+          ref: 60f29688c70aa371fed6daf2c106a9d5a617aff6
+          path: upstream
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Check and build x86 client
+        working-directory: upstream
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git rev-parse HEAD | Out-File ../source-commit.txt
+          python tools/check-source-bytes.py
+          if ($LASTEXITCODE -ne 0) { throw 'Source-byte checks failed' }
+          python tools/check-cfg.py
+          if ($LASTEXITCODE -ne 0) { throw 'Configuration checks failed' }
+          python tools/check-dt.py
+          if ($LASTEXITCODE -ne 0) { throw 'Device-thread checks failed' }
+          & .\build.ps1 -Release *>&1 | Tee-Object ../client-build.log
+          if (!(Test-Path DLSS-IV.asi)) { throw 'Client binary missing' }
+      - name: Collect client
+        shell: powershell
+        run: |
+          New-Item -ItemType Directory -Path candidate -Force | Out-Null
+          Copy-Item upstream/DLSS-IV.asi,upstream/DLSS-IV.map,upstream/LICENSE,upstream/NOTICE,upstream/DLSS-IV.cfg,source-commit.txt,client-build.log candidate/
+          Get-FileHash candidate/DLSS-IV.asi -Algorithm SHA256 | Format-List | Out-File candidate/SHA256.txt
+      - name: Upload client review artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: DLSS-IV-client-review
+          path: candidate/
+          if-no-files-found: error
+      - name: Fetch SDKs and build optional x64 helper
+        if: inputs.build_helper
+        working-directory: upstream
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & .\tools\fetch-ngx.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'NVIDIA SDK fetch or hash check failed' }
+          & .\tools\fetch-xess.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Intel SDK fetch or hash check failed' }
+          & .\build-host.ps1 -Release *>&1 | Tee-Object ../helper-build.log
+          if (!(Test-Path host/dlssiv-helper.exe)) { throw 'Helper binary missing' }
+      - name: Collect helper review artifact
+        if: inputs.build_helper
+        shell: powershell
+        run: |
+          New-Item -ItemType Directory -Path helper-review -Force | Out-Null
+          Copy-Item upstream/host/dlssiv-helper.exe,source-commit.txt,helper-build.log helper-review/
+          Get-FileHash helper-review/dlssiv-helper.exe -Algorithm SHA256 | Format-List | Out-File helper-review/SHA256.txt
+      - name: Upload helper review artifact
+        if: inputs.build_helper
+        uses: actions/upload-artifact@v7
+        with:
+          name: DLSS-IV-helper-review
+          path: helper-review/
+          if-no-files-found: error
+      - name: Upload build logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: DLSS-IV-build-logs
+          path: |
+            client-build.log
+            helper-build.log
+            source-commit.txt
+          if-no-files-found: ignore
