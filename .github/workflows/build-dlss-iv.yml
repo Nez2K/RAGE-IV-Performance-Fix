@@ -44,10 +44,14 @@ jobs:
           try {
             & .\tools\compile-shaders.ps1 *>&1 | Tee-Object ../shader-build.log
             if (-not $?) { throw 'Shader regeneration failed' }
-            git diff --stat -- source/shaders | Tee-Object ../shader-changes.txt
+            $stat = @(git diff --stat -- source/shaders)
             if ($LASTEXITCODE -ne 0) { throw 'Shader diff failed' }
-            git diff -- source/shaders | Out-File ../shader-changes.patch -Encoding utf8
+            if ($stat.Count -eq 0) { $stat = @('No changes to committed shader headers.') }
+            $stat | Out-File -LiteralPath ../shader-changes.txt -Encoding utf8
+            $stat | ForEach-Object { Write-Host $_ }
+            $diff = @(git diff -- source/shaders)
             if ($LASTEXITCODE -ne 0) { throw 'Shader diff failed' }
+            [System.IO.File]::WriteAllText((Join-Path (Split-Path -Parent (Get-Location).Path) 'shader-changes.patch'), ($diff -join "`n"), (New-Object System.Text.UTF8Encoding($false)))
           } catch {
             $_ | Out-String | Out-File ../shader-build.log -Append
             throw
@@ -68,15 +72,52 @@ jobs:
       - name: Collect client
         shell: powershell
         run: |
-          New-Item -ItemType Directory -Path candidate -Force | Out-Null
-          Copy-Item upstream/DLSS-IV.asi,upstream/DLSS-IV.map,upstream/LICENSE,upstream/NOTICE,upstream/DLSS-IV.cfg,source-commit.txt,client-build.log,shader-build.log,shader-changes.txt,shader-changes.patch candidate/
-          Get-FileHash candidate/DLSS-IV.asi -Algorithm SHA256 | Format-List | Out-File candidate/SHA256.txt
+          $ErrorActionPreference = 'Stop'
+          $log = Join-Path $PWD 'packaging.log'
+          'Collecting x86 client files' | Out-File -LiteralPath $log -Encoding utf8
+          try {
+            New-Item -ItemType Directory -Path candidate -Force | Out-Null
+            $required = @('upstream/DLSS-IV.asi', 'upstream/DLSS-IV.map', 'upstream/LICENSE', 'upstream/NOTICE', 'upstream/DLSS-IV.cfg', 'source-commit.txt')
+            $reports = @('client-build.log', 'shader-build.log', 'shader-changes.txt', 'shader-changes.patch')
+            foreach ($file in $required) {
+              if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing required file: $file" }
+              Copy-Item -LiteralPath $file -Destination candidate/ -Force
+              "Collected required file: $file" | Tee-Object -FilePath $log -Append
+            }
+            foreach ($file in $reports) {
+              if (Test-Path -LiteralPath $file -PathType Leaf) {
+                Copy-Item -LiteralPath $file -Destination candidate/ -Force
+                "Collected report: $file" | Tee-Object -FilePath $log -Append
+              } else {
+                "Optional report missing: $file" | Tee-Object -FilePath $log -Append
+              }
+            }
+            Get-FileHash -LiteralPath candidate/DLSS-IV.asi -Algorithm SHA256 | Format-List | Out-File -LiteralPath candidate/SHA256.txt
+            'Packaging complete.' | Tee-Object -FilePath $log -Append
+            Copy-Item -LiteralPath $log -Destination candidate/ -Force
+          } catch {
+            ($_ | Out-String) | Out-File -LiteralPath $log -Append
+            throw
+          }
       - name: Upload client review artifact
         uses: actions/upload-artifact@v7
         with:
           name: DLSS-IV-client-review
           path: candidate/
           if-no-files-found: error
+      - name: Preserve compiled client if review packaging fails
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: DLSS-IV-client-recovery
+          path: |
+            upstream/DLSS-IV.asi
+            upstream/DLSS-IV.map
+            upstream/DLSS-IV.cfg
+            upstream/LICENSE
+            upstream/NOTICE
+            source-commit.txt
+          if-no-files-found: ignore
       - name: Fetch SDKs and build optional x64 helper
         if: inputs.build_helper
         working-directory: upstream
@@ -115,4 +156,5 @@ jobs:
             shader-changes.patch
             helper-build.log
             source-commit.txt
+            packaging.log
           if-no-files-found: ignore
